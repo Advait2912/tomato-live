@@ -3,6 +3,7 @@ import uuid
 from decimal import Decimal
 from httpx import AsyncClient
 from app.models.order import OrderStatus
+from app.models.user import User
 
 
 @pytest.mark.asyncio
@@ -46,12 +47,66 @@ async def test_create_order_idempotent(client: AsyncClient, auth_headers_custome
         "dropoff_address": "Test Customer, Lucknow",
     }
 
+    # Same key + same payload replays original response
     response1 = await client.post("/api/orders", json=payload, headers={**auth_headers_customer, "Idempotency-Key": idempotency_key})
     assert response1.status_code == 201
 
     response2 = await client.post("/api/orders", json=payload, headers={**auth_headers_customer, "Idempotency-Key": idempotency_key})
-    assert response2.status_code == 409
-    assert response2.json()["code"] == "IDEMPOTENCY_CONFLICT"
+    assert response2.status_code == 201
+    assert response2.json()["id"] == response1.json()["id"]
+
+    # Same key + different payload returns 409
+    different_payload = {**payload, "total": "250.00"}
+    response3 = await client.post("/api/orders", json=different_payload, headers={**auth_headers_customer, "Idempotency-Key": idempotency_key})
+    assert response3.status_code == 409
+    assert response3.json()["code"] == "IDEMPOTENCY_CONFLICT"
+
+
+@pytest.mark.asyncio
+async def test_idempotency_scoped_per_user_and_fk_error_distinct(
+    client: AsyncClient,
+    db_session,
+    auth_headers_customer: dict,
+    test_restaurant: User,
+):
+    from app.core.security import create_access_token, get_password_hash
+    from app.models.user import UserRole
+
+    unique = uuid.uuid4().hex[:8]
+    customer2 = User(
+        email=f"cust2_{unique}@test.com",
+        phone=f"+91950{unique[:7]}",
+        password_hash=get_password_hash("test1234"),
+        full_name="Test Customer 2",
+        role=UserRole.CUSTOMER,
+    )
+    db_session.add(customer2)
+    await db_session.commit()
+    cust2_hdr = {"Authorization": f"Bearer {create_access_token({'sub': customer2.id, 'role': 'customer'})}"}
+
+    shared_key = f"shared-{uuid.uuid4().hex[:12]}"
+    payload = {
+        "restaurant_id": test_restaurant.id,
+        "total": "100.00",
+        "currency": "INR",
+        "pickup_lat": "26.850000",
+        "pickup_lng": "80.950000",
+        "dropoff_lat": "26.860000",
+        "dropoff_lng": "80.960000",
+        "pickup_address": "Test Restaurant, Lucknow",
+        "dropoff_address": "Test Customer, Lucknow",
+    }
+
+    r1 = await client.post("/api/orders", json=payload, headers={**auth_headers_customer, "Idempotency-Key": shared_key})
+    r2 = await client.post("/api/orders", json=payload, headers={**cust2_hdr, "Idempotency-Key": shared_key})
+    assert r1.status_code == 201
+    assert r2.status_code == 201
+    assert r1.json()["id"] != r2.json()["id"]
+
+    # Unrelated IntegrityError (non-existent restaurant_id FK) must not be reported as 409 IDEMPOTENCY_CONFLICT
+    bad_payload = {**payload, "restaurant_id": str(uuid.uuid4())}
+    r_bad = await client.post("/api/orders", json=bad_payload, headers={**auth_headers_customer, "Idempotency-Key": str(uuid.uuid4())})
+    assert r_bad.status_code == 400
 
 
 @pytest.mark.asyncio
