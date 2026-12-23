@@ -32,11 +32,29 @@ async def update_rider_location(
         raise NotFoundError("Rider", rider_id)
 
     location_service = LocationService(db)
-    await location_service.update_location(rider_id, request)
+    latest_loc = await location_service.update_location(rider_id, request)
 
+    from app.services.rider_state import RiderStateMachine
     rider.last_location_update = request.timestamp
-    rider.status = RiderStatus.ONLINE
+    # Never overwrite BUSY back to ONLINE simply because a GPS ping arrived
+    RiderStateMachine.go_online(rider)
     await db.commit()
+
+    # Broadcast latest location to any active orders assigned to this rider (no extra SELECT)
+    from app.models.order import Order, OrderStatus
+    from app.services.tracking_service import TrackingService
+
+    active_orders = await db.execute(
+        select(Order.id).where(
+            Order.rider_id == rider_id,
+            Order.status.in_([OrderStatus.READY, OrderStatus.PICKED_UP]),
+        )
+    )
+    active_order_ids = list(active_orders.scalars().all())
+    if active_order_ids:
+        tracking_service = TrackingService(db)
+        for oid in active_order_ids:
+            await tracking_service.broadcast_location_update(oid, latest_loc)
 
 
 @router.get("/{rider_id}/offers", response_model=RiderOffersResponse)
@@ -65,53 +83,15 @@ async def accept_offer(
     current_user=Depends(require_role("rider")),
     db: AsyncSession = Depends(get_db),
 ):
-    from app.models.order import Order, OrderStatus
+    from app.services.dispatch_service import DispatchService
 
     if current_user.id != rider_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized")
 
-    result = await db.execute(
-        select(Offer)
-        .where(Offer.id == offer_id, Offer.rider_id == rider_id)
-        .options(selectinload(Offer.order))
-    )
-    offer = result.scalar_one_or_none()
+    dispatch_service = DispatchService(db)
+    order = await dispatch_service.accept_offer_atomic(offer_id, rider_id)
 
-    if not offer:
-        raise NotFoundError("Offer", offer_id)
-
-    if offer.status != OfferStatus.PENDING:
-        if offer.status == OfferStatus.ACCEPTED:
-            raise OfferAlreadyAcceptedError(offer_id)
-        raise OfferExpiredError(offer_id)
-
-    if offer.is_expired:
-        offer.status = OfferStatus.EXPIRED
-        await db.commit()
-        raise OfferExpiredError(offer_id)
-
-    order = offer.order
-    if order.status != OrderStatus.READY:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Order not ready for pickup")
-
-    rider_result = await db.execute(select(Rider).where(Rider.id == rider_id))
-    rider = rider_result.scalar_one_or_none()
-    if not rider or not rider.is_available:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Rider not available")
-
-    offer.status = OfferStatus.ACCEPTED
-    from datetime import datetime, timezone
-    offer.accepted_at = datetime.now(timezone.utc)
-
-    order.status = OrderStatus.PICKED_UP
-    order.rider_id = rider_id
-    order.picked_up_at = datetime.now(timezone.utc)
-
-    rider.current_load += 1
-    if rider.current_load >= rider.capacity:
-        rider.status = RiderStatus.BUSY
-
-    await db.commit()
-    await db.refresh(order)
+    from app.services.tracking_service import TrackingService
+    await TrackingService(db).broadcast_status_update(order.id, order.status)
 
     return OrderResponse.model_validate(order)

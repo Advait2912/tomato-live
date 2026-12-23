@@ -51,22 +51,30 @@ class DispatchWorker:
 
     async def _process_ready_orders(self):
         async with async_session_maker() as db:
-            dispatch_service = DispatchService(db)
-
-            # Use raw SQL to avoid enum parameter caching issues
+            # Select only order IDs to avoid ORM hydration bugs with raw text()
             query = text("""
-                SELECT o.* FROM orders o
+                SELECT o.id FROM orders o
                 LEFT JOIN offers off ON off.order_id = o.id AND off.status IN ('pending', 'accepted')
                 WHERE o.status = 'READY' AND off.id IS NULL
+                ORDER BY o.created_at ASC
             """)
             result = await db.execute(query)
-            orders = result.scalars().all()
+            order_ids = list(result.scalars().all())
 
-            for order in orders:
-                try:
-                    await dispatch_service.dispatch_order(order.id)
-                except Exception as e:
-                    logger.error("Failed to dispatch order", order_id=order.id, error=str(e))
+        if not order_ids:
+            return
+
+        sem = asyncio.Semaphore(max(1, settings.DISPATCH_WORKER_CONCURRENCY))
+
+        async def _dispatch_one(oid: str) -> None:
+            async with sem:
+                async with async_session_maker() as session:
+                    try:
+                        await DispatchService(session).dispatch_order(oid)
+                    except Exception as e:
+                        logger.error("Failed to dispatch order", order_id=oid, error=str(e))
+
+        await asyncio.gather(*[_dispatch_one(oid) for oid in order_ids])
 
     async def _expiry_loop(self):
         while self.running:

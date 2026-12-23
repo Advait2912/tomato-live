@@ -36,7 +36,7 @@ async def track_order(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized")
 
     tracking_service = TrackingService(db)
-    queue = await tracking_service.subscribe(order_id, current_user.id)
+    queue = await tracking_service.subscribe(order_id, current_user.id, order=order)
 
     async def event_generator():
         try:
