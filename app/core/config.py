@@ -1,0 +1,56 @@
+from functools import lru_cache
+from pydantic_settings import BaseSettings, SettingsConfigDict
+from typing import Optional
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=True,
+        extra="ignore"
+    )
+
+    APP_NAME: str = "tomato-live"
+    APP_ENV: str = "development"
+    DEBUG: bool = True
+    HOST: str = "0.0.0.0"
+    PORT: int = 8000
+
+    DATABASE_URL: str
+    DATABASE_POOL_SIZE: int = 20
+    DATABASE_MAX_OVERFLOW: int = 10
+
+    REDIS_URL: str
+
+    SECRET_KEY: str
+    ALGORITHM: str = "HS256"
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
+    REFRESH_TOKEN_EXPIRE_DAYS: int = 7
+
+    JWT_SECRET_KEY: str
+    JWT_ALGORITHM: str = "HS256"
+
+    WEBHOOK_SECRET: str = "whsec_aiopen_r2_test"
+
+    DISPATCH_SEARCH_RADIUS_KM: float = 5.0
+    DISPATCH_OFFER_TIMEOUT_SECONDS: int = 30
+    DISPATCH_MAX_RETRIES: int = 3
+    DISPATCH_WORKER_CONCURRENCY: int = 5
+
+    RIDER_OFFLINE_THRESHOLD_SECONDS: int = 60
+    RIDER_LOCATION_UPDATE_INTERVAL_SECONDS: int = 5
+
+    AI_PROVIDER: str = "mock"
+    AI_API_KEY: Optional[str] = None
+    AI_MODEL: str = "gpt-4o-mini"
+
+    EVAL_ENABLED: bool = False
+
+    LOG_LEVEL: str = "INFO"
+    LOG_FORMAT: str = "json"
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
