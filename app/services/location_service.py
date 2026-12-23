@@ -3,17 +3,37 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Optional
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, delete, func, text
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import select, text
 
 import redis.asyncio as redis
 
 from app.core.config import get_settings
+from app.core.logging import get_logger
 from app.models.rider_location import RiderLocation
 from app.models.rider import Rider, RiderStatus
 from app.schemas.rider import RiderLocationUpdate
+from app.services.rider_state import RiderStateMachine
 
 settings = get_settings()
+logger = get_logger(__name__)
+
+from weakref import WeakKeyDictionary
+
+_redis_clients_by_loop: WeakKeyDictionary = WeakKeyDictionary()
+
+
+def _get_redis_client(url: str) -> redis.Redis:
+    import asyncio
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return redis.from_url(url, decode_responses=True)
+    loop_clients = _redis_clients_by_loop.setdefault(loop, {})
+    client = loop_clients.get(url)
+    if client is None:
+        client = redis.from_url(url, decode_responses=True)
+        loop_clients[url] = client
+    return client
 
 
 class LocationService:
@@ -24,10 +44,10 @@ class LocationService:
     @property
     def redis(self) -> redis.Redis:
         if self._redis is None:
-            self._redis = redis.from_url(settings.REDIS_URL, decode_responses=True)
+            self._redis = _get_redis_client(get_settings().REDIS_URL)
         return self._redis
 
-    async def update_location(self, rider_id: str, location: RiderLocationUpdate) -> None:
+    async def update_location(self, rider_id: str, location: RiderLocationUpdate) -> RiderLocation:
         location_record = RiderLocation(
             id=str(uuid.uuid4()),
             rider_id=rider_id,
@@ -40,16 +60,30 @@ class LocationService:
         )
         self.db.add(location_record)
 
-        await self._update_redis_geo(rider_id, location.latitude, location.longitude)
+        ts = location.timestamp
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        await self._update_redis_geo(rider_id, location.latitude, location.longitude, ts)
 
         await self.db.flush()
+        return location_record
 
-    async def _update_redis_geo(self, rider_id: str, lat: Decimal, lng: Decimal) -> None:
+    async def _update_redis_geo(
+        self,
+        rider_id: str,
+        lat: Decimal,
+        lng: Decimal,
+        timestamp: Optional[datetime] = None,
+    ) -> None:
         try:
-            await self.redis.geoadd("riders:locations", (float(lng), float(lat), rider_id))
-            await self.redis.expire("riders:locations", settings.RIDER_OFFLINE_THRESHOLD_SECONDS * 2)
-        except Exception:
-            pass
+            ts_epoch = (timestamp or datetime.now(timezone.utc)).timestamp()
+            # Batch GEOADD + ZADD in a single Redis round trip
+            async with self.redis.pipeline(transaction=False) as pipe:
+                pipe.geoadd("riders:locations", (float(lng), float(lat), rider_id))
+                pipe.zadd("riders:last_update", {rider_id: ts_epoch})
+                await pipe.execute()
+        except Exception as exc:
+            logger.warning("Redis GEO update failed; relying on PostGIS", rider_id=rider_id, error=str(exc))
 
     async def get_nearest_riders(
         self,
@@ -59,6 +93,7 @@ class LocationService:
         limit: int = 10,
     ) -> list[dict]:
         try:
+            threshold = datetime.now(timezone.utc).timestamp() - get_settings().RIDER_OFFLINE_THRESHOLD_SECONDS
             results = await self.redis.georadius(
                 "riders:locations",
                 float(lng),
@@ -70,17 +105,29 @@ class LocationService:
                 count=limit,
                 sort="ASC",
             )
-            return [
-                {
-                    "rider_id": r[0],
-                    "distance_km": r[1],
-                    "latitude": Decimal(str(r[2][1])),
-                    "longitude": Decimal(str(r[2][0])),
-                }
-                for r in results
-            ]
-        except Exception:
-            return await self._get_nearest_riders_postgis(lat, lng, radius_km, limit)
+            rider_ids = [r[0] for r in results]
+            if not rider_ids:
+                return await self._get_nearest_riders_postgis(lat, lng, radius_km, limit)
+
+            # Batch-fetch per-rider freshness timestamps in a single Redis round trip
+            scores = await self.redis.zmscore("riders:last_update", rider_ids)
+            fresh = []
+            for r, last_ts in zip(results, scores):
+                if last_ts is not None and last_ts < threshold:
+                    continue
+                fresh.append(
+                    {
+                        "rider_id": r[0],
+                        "distance_km": r[1],
+                        "latitude": Decimal(str(r[2][1])),
+                        "longitude": Decimal(str(r[2][0])),
+                    }
+                )
+            if fresh:
+                return fresh
+        except Exception as exc:
+            logger.warning("Redis GEO lookup failed; falling back to PostGIS", error=str(exc))
+        return await self._get_nearest_riders_postgis(lat, lng, radius_km, limit)
 
     async def _get_nearest_riders_postgis(
         self,
@@ -89,29 +136,51 @@ class LocationService:
         radius_km: float,
         limit: int,
     ) -> list[dict]:
-        from geoalchemy2.functions import ST_Distance, ST_MakePoint, ST_SetSRID
-        from sqlalchemy import select
-
-        point = ST_SetSRID(ST_MakePoint(float(lng), float(lat)), 4326)
-
-        query = (
-            select(
-                Rider.id,
-                Rider.latitude,
-                Rider.longitude,
-                ST_Distance(Rider.geom, point).label("distance"),
+        threshold = datetime.now(timezone.utc).timestamp() - get_settings().RIDER_OFFLINE_THRESHOLD_SECONDS
+        query = text("""
+            WITH latest_locations AS (
+                SELECT DISTINCT ON (rl.rider_id)
+                    rl.rider_id,
+                    rl.latitude,
+                    rl.longitude,
+                    rl.timestamp
+                FROM rider_locations rl
+                ORDER BY rl.rider_id, rl.timestamp DESC
             )
-            .where(Rider.status == RiderStatus.ONLINE.value)
-            .where(ST_Distance(Rider.geom, point) <= radius_km * 1000)
-            .order_by("distance")
-            .limit(limit)
-        )
+            SELECT
+                r.id AS rider_id,
+                ll.latitude,
+                ll.longitude,
+                ST_Distance(
+                    ST_SetSRID(ST_MakePoint(ll.longitude::double precision, ll.latitude::double precision), 4326)::geography,
+                    ST_SetSRID(ST_MakePoint(:lng, :lat), 4326)::geography
+                ) AS distance_m
+            FROM riders r
+            JOIN latest_locations ll ON r.id = ll.rider_id
+            WHERE r.status = 'online'
+              AND ll.timestamp >= :cutoff
+              AND ST_Distance(
+                    ST_SetSRID(ST_MakePoint(ll.longitude::double precision, ll.latitude::double precision), 4326)::geography,
+                    ST_SetSRID(ST_MakePoint(:lng, :lat), 4326)::geography
+                  ) <= :radius_m
+            ORDER BY distance_m ASC
+            LIMIT :limit
+        """)
 
-        result = await self.db.execute(query)
+        result = await self.db.execute(
+            query,
+            {
+                "lat": float(lat),
+                "lng": float(lng),
+                "radius_m": float(radius_km) * 1000.0,
+                "cutoff": datetime.fromtimestamp(threshold, tz=timezone.utc),
+                "limit": limit,
+            },
+        )
         return [
             {
-                "rider_id": row.id,
-                "distance_km": float(row.distance) / 1000,
+                "rider_id": row.rider_id,
+                "distance_km": float(row.distance_m) / 1000.0,
                 "latitude": row.latitude,
                 "longitude": row.longitude,
             }
@@ -119,15 +188,15 @@ class LocationService:
         ]
 
     async def mark_offline_riders(self) -> int:
-        threshold = datetime.now(timezone.utc).timestamp() - settings.RIDER_OFFLINE_THRESHOLD_SECONDS
+        threshold = datetime.now(timezone.utc).timestamp() - get_settings().RIDER_OFFLINE_THRESHOLD_SECONDS
 
         try:
             rider_ids = await self.redis.zrangebyscore("riders:last_update", 0, threshold)
             if rider_ids:
                 await self.redis.zrem("riders:last_update", *rider_ids)
                 await self.redis.zrem("riders:locations", *rider_ids)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Redis stale-rider cleanup failed", error=str(exc))
 
         result = await self.db.execute(
             select(Rider).where(
@@ -139,8 +208,8 @@ class LocationService:
 
         count = 0
         for rider in riders:
-            rider.status = RiderStatus.OFFLINE
-            count += 1
+            if RiderStateMachine.go_offline(rider):
+                count += 1
 
         await self.db.commit()
         return count
@@ -154,8 +223,8 @@ class LocationService:
                     "longitude": Decimal(str(pos[0][0])),
                     "latitude": Decimal(str(pos[0][1])),
                 }
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Redis GEO update failed; relying on PostGIS", rider_id=rider_id, error=str(exc))
 
         result = await self.db.execute(
             select(RiderLocation)

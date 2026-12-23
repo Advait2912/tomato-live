@@ -5,35 +5,55 @@ from typing import Optional, Dict, Set
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
+from app.core.config import get_settings
+from app.core.logging import get_logger
 from app.models.order import Order, OrderStatus
 from app.models.tracking import OrderTracking
 from app.models.rider_location import RiderLocation
 from app.services.eta_service import ETAService
+from app.services.location_service import _get_redis_client
+
+logger = get_logger(__name__)
+
+# Process-wide subscription registry for fast local SSE fan-out.
+# Events are also published to Redis channel `order:{order_id}:events` so
+# multi-worker deployments can bridge updates across processes via Pub/Sub.
+_subscriptions: Dict[str, Set[asyncio.Queue]] = {}
+_locks: Dict[str, asyncio.Lock] = {}
+
+
+def order_events_channel(order_id: str) -> str:
+    """Return the Redis Pub/Sub channel name for an order's live events."""
+    return f"order:{order_id}:events"
 
 
 class TrackingService:
     def __init__(self, db: AsyncSession):
         self.db = db
         self.eta_service = ETAService(db)
-        self._subscriptions: Dict[str, Set[asyncio.Queue]] = {}
-        self._locks: Dict[str, asyncio.Lock] = {}
 
     def _get_lock(self, order_id: str) -> asyncio.Lock:
-        if order_id not in self._locks:
-            self._locks[order_id] = asyncio.Lock()
-        return self._locks[order_id]
+        if order_id not in _locks:
+            _locks[order_id] = asyncio.Lock()
+        return _locks[order_id]
 
-    async def subscribe(self, order_id: str, customer_id: str) -> asyncio.Queue:
-        order = await self._get_order_with_auth(order_id, customer_id)
+    async def subscribe(
+        self,
+        order_id: str,
+        user_id: str,
+        order: Optional[Order] = None,
+    ) -> asyncio.Queue:
+        if order is None:
+            order = await self._get_order_with_auth(order_id, user_id)
         if not order:
             raise ValueError("Order not found or unauthorized")
 
         queue: asyncio.Queue = asyncio.Queue(maxsize=100)
 
         async with self._get_lock(order_id):
-            if order_id not in self._subscriptions:
-                self._subscriptions[order_id] = set()
-            self._subscriptions[order_id].add(queue)
+            if order_id not in _subscriptions:
+                _subscriptions[order_id] = set()
+            _subscriptions[order_id].add(queue)
 
         await self._send_current_state(queue, order)
 
@@ -41,12 +61,11 @@ class TrackingService:
 
     async def unsubscribe(self, order_id: str, queue: asyncio.Queue) -> None:
         async with self._get_lock(order_id):
-            if order_id in self._subscriptions:
-                self._subscriptions[order_id].discard(queue)
-                if not self._subscriptions[order_id]:
-                    del self._subscriptions[order_id]
-                    if order_id in self._locks:
-                        del self._locks[order_id]
+            if order_id in _subscriptions:
+                _subscriptions[order_id].discard(queue)
+                if not _subscriptions[order_id]:
+                    del _subscriptions[order_id]
+                    _locks.pop(order_id, None)
 
     async def _send_current_state(self, queue: asyncio.Queue, order: Order) -> None:
         tracking = await self._get_or_create_tracking(order.id)
@@ -99,6 +118,10 @@ class TrackingService:
         await self._broadcast(order_id, event)
 
     async def broadcast_status_update(self, order_id: str, status: OrderStatus) -> None:
+        # Skip ETA/order DB queries when no SSE subscriber is listening for this order
+        if order_id not in _subscriptions:
+            return
+
         eta = await self.eta_service.calculate_eta_by_id(order_id)
 
         event = {
@@ -113,20 +136,38 @@ class TrackingService:
 
     async def _broadcast(self, order_id: str, event: dict) -> None:
         async with self._get_lock(order_id):
-            if order_id in self._subscriptions:
+            if order_id in _subscriptions:
                 dead_queues = set()
-                for queue in self._subscriptions[order_id]:
+                for queue in _subscriptions[order_id]:
                     try:
                         queue.put_nowait(event)
                     except asyncio.QueueFull:
                         dead_queues.add(queue)
 
                 for dead_queue in dead_queues:
-                    self._subscriptions[order_id].discard(dead_queue)
+                    _subscriptions[order_id].discard(dead_queue)
+                if not _subscriptions[order_id]:
+                    del _subscriptions[order_id]
+                    _locks.pop(order_id, None)
 
-    async def _get_order_with_auth(self, order_id: str, customer_id: str) -> Optional[Order]:
+        # Best-effort cross-process publish via Redis Pub/Sub
+        await self._publish_redis_event(order_id, event)
+
+    async def _publish_redis_event(self, order_id: str, event: dict) -> None:
+        try:
+            redis_client = _get_redis_client(get_settings().REDIS_URL)
+            await redis_client.publish(order_events_channel(order_id), json.dumps(event, default=str))
+        except Exception as exc:
+            logger.warning("Redis Pub/Sub publish failed", order_id=order_id, error=str(exc))
+
+    async def _get_order_with_auth(self, order_id: str, user_id: str) -> Optional[Order]:
         result = await self.db.execute(
-            select(Order).where(Order.id == order_id, Order.customer_id == customer_id)
+            select(Order).where(
+                Order.id == order_id,
+                (Order.customer_id == user_id)
+                | (Order.restaurant_id == user_id)
+                | (Order.rider_id == user_id),
+            )
         )
         return result.scalar_one_or_none()
 
