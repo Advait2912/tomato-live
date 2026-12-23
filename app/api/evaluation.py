@@ -1,12 +1,10 @@
 import uuid
-import hashlib
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
 
 from app.core.config import get_settings
 from app.core.database import get_db
-from app.core.security import create_access_token
+from app.core.security import create_access_token, get_password_hash
 from app.models.user import User, UserRole
 from app.models.rider import Rider, RiderStatus
 from app.schemas.eval import EvalActorsRequest, EvalActorsResponse, EvalRider, EvalRestaurant, EvalCustomer
@@ -14,8 +12,14 @@ from app.schemas.eval import EvalActorsRequest, EvalActorsResponse, EvalRider, E
 router = APIRouter()
 settings = get_settings()
 
-def simple_hash(password: str) -> str:
-    return hashlib.sha256(password.encode()).hexdigest()
+_EVAL_PASSWORD_HASH = None
+
+
+def _get_eval_password_hash() -> str:
+    global _EVAL_PASSWORD_HASH
+    if _EVAL_PASSWORD_HASH is None:
+        _EVAL_PASSWORD_HASH = get_password_hash("t123")
+    return _EVAL_PASSWORD_HASH
 
 
 @router.post("/actors", response_model=EvalActorsResponse)
@@ -36,7 +40,7 @@ async def generate_eval_actors(
             id=rider_id,
             email=f"r{i}_{uuid.uuid4().hex[:6]}@eval.test",
             phone=f"+91900{uuid.uuid4().int % 1000000:06d}",
-            password_hash=simple_hash("t123"),
+            password_hash=_get_eval_password_hash(),
             full_name=f"Eval Rider {i}",
             role=UserRole.RIDER,
         )
@@ -59,7 +63,7 @@ async def generate_eval_actors(
             id=restaurant_id,
             email=f"rest{i}_{uuid.uuid4().hex[:6]}@eval.test",
             phone=f"+91910{uuid.uuid4().int % 1000000:06d}",
-            password_hash=simple_hash("t123"),
+            password_hash=_get_eval_password_hash(),
             full_name=f"Eval Restaurant {i}",
             role=UserRole.RESTAURANT,
         )
@@ -74,7 +78,7 @@ async def generate_eval_actors(
             id=customer_id,
             email=f"cust{i}_{uuid.uuid4().hex[:6]}@eval.test",
             phone=f"+91920{uuid.uuid4().int % 1000000:06d}",
-            password_hash=simple_hash("t123"),
+            password_hash=_get_eval_password_hash(),
             full_name=f"Eval Customer {i}",
             role=UserRole.CUSTOMER,
         )

@@ -46,6 +46,7 @@ class Settings(BaseSettings):
     AI_MODEL: str = "gpt-4o-mini"
 
     EVAL_ENABLED: bool = False
+    CORS_ORIGINS: list[str] = ["*"]
 
     LOG_LEVEL: str = "INFO"
     LOG_FORMAT: str = "json"

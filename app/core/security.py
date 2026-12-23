@@ -15,6 +15,7 @@ class TokenData(BaseModel):
     sub: str
     role: str
     exp: datetime
+    type: Optional[str] = None
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
@@ -73,7 +74,8 @@ def verify_webhook_signature(payload: bytes, signature_header: str, secret: str,
         if abs(time.time() - t) > tolerance_seconds:
             return False
 
-        expected = hmac.new(secret.encode(), f"{t}.{payload.decode()}".encode(), hashlib.sha256).hexdigest()
+        signed_payload = f"{t}.".encode("utf-8") + payload
+        expected = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
         return hmac.compare_digest(expected, v1)
     except (ValueError, IndexError):
         return False

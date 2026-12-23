@@ -32,7 +32,7 @@ async def get_current_user(
 
 def require_role(*roles: str):
     async def role_checker(current_user: User = Depends(get_current_user)) -> User:
-        if current_user.role.value not in roles and "admin" not in roles:
+        if current_user.role.value not in roles:
             raise AuthorizationError(f"Required role: {', '.join(roles)}")
         return current_user
     return role_checker

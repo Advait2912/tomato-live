@@ -5,9 +5,12 @@ from sqlalchemy import select
 from app.core.database import get_db
 from app.core.security import create_access_token, create_refresh_token, get_password_hash, verify_password
 from app.models.user import User, UserRole
+from app.models.rider import Rider, RiderStatus
 from app.schemas.auth import LoginRequest, RegisterRequest, Token
 
 router = APIRouter()
+
+_SELF_REGISTER_ROLES = {UserRole.CUSTOMER.value, UserRole.RESTAURANT.value, UserRole.RIDER.value}
 
 
 @router.post("/register", response_model=Token, status_code=status.HTTP_201_CREATED)
@@ -16,17 +19,23 @@ async def register(request: RegisterRequest, db: AsyncSession = Depends(get_db))
     if existing.scalar_one_or_none():
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email or phone already registered")
 
-    if request.role not in [r.value for r in UserRole]:
+    if request.role not in _SELF_REGISTER_ROLES:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid role")
 
+    role_enum = UserRole(request.role)
     user = User(
         email=request.email,
         phone=request.phone,
         password_hash=get_password_hash(request.password),
         full_name=request.full_name,
-        role=UserRole(request.role),
+        role=role_enum,
     )
     db.add(user)
+    await db.flush()
+
+    if role_enum == UserRole.RIDER:
+        db.add(Rider(id=user.id, capacity=2, current_load=0, status=RiderStatus.OFFLINE))
+
     await db.commit()
     await db.refresh(user)
 
