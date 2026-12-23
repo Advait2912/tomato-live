@@ -43,7 +43,7 @@ class Order(Base):
     pickup_address: Mapped[str] = mapped_column(Text, nullable=False)
     dropoff_address: Mapped[str] = mapped_column(Text, nullable=False)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
-    idempotency_key: Mapped[str | None] = mapped_column(String(64), unique=True, nullable=True, index=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
     )
@@ -69,7 +69,7 @@ class Order(Base):
     __table_args__ = (
         Index("ix_orders_status_created", "status", "created_at"),
         Index("ix_orders_rider_status", "rider_id", "status"),
-        UniqueConstraint("idempotency_key", name="uq_orders_idempotency_key"),
+        UniqueConstraint("customer_id", "idempotency_key", name="uq_orders_customer_idempotency_key"),
     )
 
     def can_transition_to(self, new_status: OrderStatus) -> bool:
