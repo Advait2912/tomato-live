@@ -634,3 +634,30 @@ User Question → LLM (with tools) → Tool Calls → Backend Data → LLM → A
 
 *Document version: 1.0*
 *Last updated: 2024-12-23*
+
+
+---
+
+## 9. Hardened Runtime Architecture (Updated)
+
+### Service Decomposition
+- `DispatchEngine` (`app/services/dispatch_engine.py`): locks `READY` orders (`FOR UPDATE SKIP LOCKED`), selects nearest eligible riders accounting for `current_load + active_unexpired_pending_offers < capacity`.
+- `OfferManager` (`app/services/offer_manager.py`): creates offers under locked `Rider` rows, performs atomic compare-and-swap offer acceptance, cancels competing pending offers, and bulk-expires overdue offers.
+- `RedispatchService` (`app/services/redispatch_service.py`): re-dispatches distinct `READY` orders with expired offers and no active offer.
+- `DispatchService` (`app/services/dispatch_service.py`): thin backward-compatible facade delegating to the three focused services above.
+- `RiderStateMachine` (`app/services/rider_state.py`): single source of truth for `OFFLINE <-> ONLINE <-> BUSY` transitions.
+
+### Lock Ordering Invariant
+To prevent deadlocks under concurrent dispatch and API requests, locks are always acquired in strict order:
+1. `offers` (atomic conditional `UPDATE ... RETURNING order_id` during acceptance)
+2. `orders` (`SELECT ... FOR UPDATE` / `SKIP LOCKED`)
+3. `riders` (`SELECT ... FOR UPDATE` / `SKIP LOCKED`)
+
+### Redis Key Schema
+| Key / Channel | Type | Purpose |
+|---|---|---|
+| `riders:locations` | GEO set | Rider longitude/latitude for nearest-neighbor queries |
+| `riders:last_update` | Sorted Set (ZSET) | Per-rider Unix epoch timestamp for freshness filtering (`ZMSCORE`) and stale eviction (`ZRANGEBYSCORE`) |
+| `order:{order_id}:events` | Pub/Sub Channel | Best-effort cross-process broadcast for SSE tracking events |
+
+PostgreSQL/PostGIS remains authoritative for rider status, history, capacity, order state, and idempotency. Redis accelerates lookup and cross-process event fan-out.

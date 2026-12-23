@@ -177,7 +177,8 @@ After running `POST /api/eval/actors` (requires `EVAL_ENABLED=true`):
   "riders": 10,
   "restaurants": 10,
   "customers": 10,
-  "near": {"lat": 26.85, "lng": 80.95},
+  "lat": 26.85,
+  "lng": 80.95,
   "rider_capacity": 2
 }
 ```

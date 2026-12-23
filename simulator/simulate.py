@@ -1,181 +1,420 @@
 #!/usr/bin/env python3
 """
-Simulator for Tomato Live - creates test orders and riders to verify dispatch correctness.
+Simulator for Tomato Live - drives eval actors, orders, concurrent GPS updates,
+rider disconnect/reconnect, offer acceptance, expiry/retry, and SSE tracking.
 """
+import argparse
 import asyncio
+import os
 import random
 import uuid
-from decimal import Decimal
 from datetime import datetime, timezone
+from decimal import Decimal
 
 import httpx
-from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
-from sqlalchemy import select
+from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from app.core.config import get_settings
-from app.core.database import Base
-from app.core.security import get_password_hash, create_access_token
-from app.models.user import User, UserRole
-from app.models.rider import Rider, RiderStatus
+from app.core.security import create_access_token, get_password_hash
 from app.models.order import Order, OrderStatus
-
-
-settings = get_settings()
+from app.models.rider import Rider, RiderStatus
+from app.models.user import User, UserRole
 
 BASE_LAT = 26.85
 BASE_LNG = 80.95
-RADIUS_KM = 3.0
 
 
-def random_location():
-    lat_offset = random.uniform(-0.03, 0.03)
-    lng_offset = random.uniform(-0.03, 0.03)
-    return Decimal(str(BASE_LAT + lat_offset)), Decimal(str(BASE_LNG + lng_offset))
+def random_location(base_lat: float = BASE_LAT, base_lng: float = BASE_LNG) -> tuple[Decimal, Decimal]:
+    lat_offset = random.uniform(-0.02, 0.02)
+    lng_offset = random.uniform(-0.02, 0.02)
+    return (
+        Decimal(f"{base_lat + lat_offset:.6f}"),
+        Decimal(f"{base_lng + lng_offset:.6f}"),
+    )
 
 
-async def create_test_users(db_session, num_riders: int, num_restaurants: int, num_customers: int):
+def _assert_safe_db_url(db_url: str) -> None:
+    db_name = make_url(db_url).database or ""
+    if db_name == "tomato_live" and os.getenv("SIM_ALLOW_DEV_DB") != "1":
+        raise RuntimeError(
+            "Refusing direct DB writes to development database 'tomato_live'. "
+            "Pass a dedicated *_test database via SIM_DATABASE_URL or use --use-eval-api."
+        )
+
+
+async def create_actors_via_api(
+    client: httpx.AsyncClient,
+    num_riders: int,
+    num_restaurants: int,
+    num_customers: int,
+    rider_capacity: int = 2,
+) -> tuple[list[dict], list[dict], list[dict]]:
+    resp = await client.post(
+        "/api/eval/actors",
+        json={
+            "riders": num_riders,
+            "restaurants": num_restaurants,
+            "customers": num_customers,
+            "lat": BASE_LAT,
+            "lng": BASE_LNG,
+            "rider_capacity": rider_capacity,
+        },
+    )
+    resp.raise_for_status()
+    data = resp.json()
+
     riders = []
-    restaurants = []
-    customers = []
-
-    for i in range(num_riders):
-        user = User(
-            id=str(uuid.uuid4()),
-            email=f"sim_rider_{i}_{uuid.uuid4().hex[:8]}@sim.test",
-            phone=f"+919000{i:07d}",
-            password_hash=get_password_hash("sim1234"),
-            full_name=f"Sim Rider {i}",
-            role=UserRole.RIDER,
-        )
-        db_session.add(user)
-        await db_session.flush()
-
+    for r in data["riders"]:
         lat, lng = random_location()
-        rider = Rider(
-            id=user.id,
-            user_id=user.id,
-            capacity=2,
-            current_load=0,
-            status=RiderStatus.ONLINE,
+        riders.append(
+            {
+                "id": r["id"],
+                "token": r["token"],
+                "headers": {"Authorization": f"Bearer {r['token']}"},
+                "capacity": r["capacity"],
+                "lat": lat,
+                "lng": lng,
+                "connected": True,
+            }
         )
-        db_session.add(rider)
-        riders.append({"user": user, "rider": rider, "lat": lat, "lng": lng})
 
-    for i in range(num_restaurants):
-        user = User(
-            id=str(uuid.uuid4()),
-            email=f"sim_restaurant_{i}_{uuid.uuid4().hex[:8]}@sim.test",
-            phone=f"+919100{i:07d}",
-            password_hash=get_password_hash("sim1234"),
-            full_name=f"Sim Restaurant {i}",
-            role=UserRole.RESTAURANT,
-        )
-        db_session.add(user)
-        restaurants.append(user)
-
-    for i in range(num_customers):
-        user = User(
-            id=str(uuid.uuid4()),
-            email=f"sim_customer_{i}_{uuid.uuid4().hex[:8]}@sim.test",
-            phone=f"+919200{i:07d}",
-            password_hash=get_password_hash("sim1234"),
-            full_name=f"Sim Customer {i}",
-            role=UserRole.CUSTOMER,
-        )
-        db_session.add(user)
-        customers.append(user)
-
-    await db_session.commit()
+    restaurants = [
+        {"id": r["id"], "token": r["token"], "headers": {"Authorization": f"Bearer {r['token']}"}}
+        for r in data["restaurants"]
+    ]
+    customers = [
+        {"id": c["id"], "token": c["token"], "headers": {"Authorization": f"Bearer {c['token']}"}}
+        for c in data["customers"]
+    ]
     return riders, restaurants, customers
 
 
-async def create_orders(db_session, customers, restaurants, count: int):
-    orders = []
-    for i in range(count):
+async def create_actors_direct_db(
+    db_url: str,
+    num_riders: int,
+    num_restaurants: int,
+    num_customers: int,
+    rider_capacity: int = 2,
+) -> tuple[list[dict], list[dict], list[dict]]:
+    _assert_safe_db_url(db_url)
+    engine = create_async_engine(db_url)
+    sf = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+    riders, restaurants, customers = [], [], []
+    pw_hash = get_password_hash("sim1234")
+    async with sf() as db:
+        for i in range(num_riders):
+            uid = str(uuid.uuid4())
+            db.add(
+                User(
+                    id=uid,
+                    email=f"sim_rider_{i}_{uuid.uuid4().hex[:8]}@sim.test",
+                    phone=f"+9190{uuid.uuid4().int % 10**8:08d}",
+                    password_hash=pw_hash,
+                    full_name=f"Sim Rider {i}",
+                    role=UserRole.RIDER,
+                )
+            )
+            await db.flush()
+            db.add(
+                Rider(
+                    id=uid,
+                    capacity=rider_capacity,
+                    current_load=0,
+                    status=RiderStatus.ONLINE,
+                )
+            )
+            token = create_access_token({"sub": uid, "role": "rider"})
+            lat, lng = random_location()
+            riders.append(
+                {
+                    "id": uid,
+                    "token": token,
+                    "headers": {"Authorization": f"Bearer {token}"},
+                    "capacity": rider_capacity,
+                    "lat": lat,
+                    "lng": lng,
+                    "connected": True,
+                }
+            )
+
+        for i in range(num_restaurants):
+            uid = str(uuid.uuid4())
+            db.add(
+                User(
+                    id=uid,
+                    email=f"sim_rest_{i}_{uuid.uuid4().hex[:8]}@sim.test",
+                    phone=f"+9191{uuid.uuid4().int % 10**8:08d}",
+                    password_hash=pw_hash,
+                    full_name=f"Sim Restaurant {i}",
+                    role=UserRole.RESTAURANT,
+                )
+            )
+            token = create_access_token({"sub": uid, "role": "restaurant"})
+            restaurants.append({"id": uid, "token": token, "headers": {"Authorization": f"Bearer {token}"}})
+
+        for i in range(num_customers):
+            uid = str(uuid.uuid4())
+            db.add(
+                User(
+                    id=uid,
+                    email=f"sim_cust_{i}_{uuid.uuid4().hex[:8]}@sim.test",
+                    phone=f"+9192{uuid.uuid4().int % 10**8:08d}",
+                    password_hash=pw_hash,
+                    full_name=f"Sim Customer {i}",
+                    role=UserRole.CUSTOMER,
+                )
+            )
+            token = create_access_token({"sub": uid, "role": "customer"})
+            customers.append({"id": uid, "token": token, "headers": {"Authorization": f"Bearer {token}"}})
+
+        await db.commit()
+    await engine.dispose()
+    return riders, restaurants, customers
+
+
+async def create_orders_via_api(
+    client: httpx.AsyncClient,
+    customers: list[dict],
+    restaurants: list[dict],
+    count: int,
+    concurrency: int = 20,
+) -> list[dict]:
+    sem = asyncio.Semaphore(concurrency)
+    created: list[dict] = []
+
+    async def _one(idx: int) -> dict | None:
         customer = random.choice(customers)
         restaurant = random.choice(restaurants)
-        pickup_lat, pickup_lng = random_location()
-        dropoff_lat, dropoff_lng = random_location()
-
-        order = Order(
-            id=str(uuid.uuid4()),
-            customer_id=customer.id,
-            restaurant_id=restaurant.id,
-            total=Decimal(str(random.uniform(50, 500))).quantize(Decimal("0.01")),
-            currency="INR",
-            pickup_lat=pickup_lat,
-            pickup_lng=pickup_lng,
-            dropoff_lat=dropoff_lat,
-            dropoff_lng=dropoff_lng,
-            pickup_address=f"Pickup {i}",
-            dropoff_address=f"Dropoff {i}",
-            status=OrderStatus.READY,
-            ready_at=datetime.now(timezone.utc),
-        )
-        db_session.add(order)
-        orders.append(order)
-
-    await db_session.commit()
-    return orders
-
-
-async def simulate_rider_movement(riders, duration_seconds: int = 60):
-    async with httpx.AsyncClient(base_url="http://localhost:8000") as client:
-        for rider_data in riders:
-            token = create_access_token({"sub": rider_data["user"].id, "role": "rider"})
-            headers = {"Authorization": f"Bearer {token}"}
-
-        for _ in range(duration_seconds // 5):
-            for rider_data in riders:
-                lat_offset = random.uniform(-0.001, 0.001)
-                lng_offset = random.uniform(-0.001, 0.001)
-                new_lat = rider_data["lat"] + Decimal(str(lat_offset))
-                new_lng = rider_data["lng"] + Decimal(str(lng_offset))
-
-                rider_data["lat"] = new_lat
-                rider_data["lng"] = new_lng
-
-                token = create_access_token({"sub": rider_data["user"].id, "role": "rider"})
-                headers = {"Authorization": f"Bearer {token}"}
-
-                await client.post(
-                    f"/api/riders/{rider_data['rider'].id}/location",
-                    json={
-                        "latitude": str(new_lat),
-                        "longitude": str(new_lng),
-                        "accuracy": 10.0,
-                        "heading": random.uniform(0, 360),
-                        "speed": random.uniform(0, 10),
-                        "timestamp": datetime.now(timezone.utc).isoformat(),
-                    },
-                    headers=headers,
+        p_lat, p_lng = random_location()
+        d_lat, d_lng = random_location()
+        idem_key = f"sim-{uuid.uuid4().hex}"
+        async with sem:
+            r = await client.post(
+                "/api/orders",
+                json={
+                    "restaurant_id": restaurant["id"],
+                    "total": f"{random.uniform(50, 500):.2f}",
+                    "currency": "INR",
+                    "pickup_lat": str(p_lat),
+                    "pickup_lng": str(p_lng),
+                    "dropoff_lat": str(d_lat),
+                    "dropoff_lng": str(d_lng),
+                    "pickup_address": f"Pickup {idx}",
+                    "dropoff_address": f"Dropoff {idx}",
+                },
+                headers={**customer["headers"], "Idempotency-Key": idem_key},
+            )
+            if r.status_code != 201:
+                return None
+            order = r.json()
+            for st in ("ACCEPTED", "READY"):
+                sr = await client.post(
+                    f"/api/orders/{order['id']}/status",
+                    json={"status": st},
+                    headers=restaurant["headers"],
                 )
+                if sr.status_code != 200:
+                    return None
+                order = sr.json()
+            return {"order": order, "customer": customer, "restaurant": restaurant}
 
-            await asyncio.sleep(5)
+    results = await asyncio.gather(*[_one(i) for i in range(count)])
+    for item in results:
+        if item is not None:
+            created.append(item)
+    return created
 
 
-async def main():
-    print("Starting Tomato Live Simulator...")
+async def send_gps_tick(
+    client: httpx.AsyncClient,
+    riders: list[dict],
+    concurrency: int = 25,
+    disconnect_rate: float = 0.05,
+) -> tuple[int, int]:
+    sem = asyncio.Semaphore(concurrency)
+    sent = 0
+    skipped = 0
 
-    engine = create_async_engine(settings.DATABASE_URL)
-    async_session = async_sessionmaker(engine, expire_on_commit=False)
+    async def _ping(rider: dict) -> bool:
+        if not rider["connected"]:
+            if random.random() < 0.3:
+                rider["connected"] = True
+            else:
+                return False
+        elif random.random() < disconnect_rate:
+            rider["connected"] = False
+            return False
 
-    async with async_session() as db:
-        print("Creating test users...")
-        riders, restaurants, customers = await create_test_users(db, 100, 10, 50)
+        rider["lat"] = rider["lat"] + Decimal(f"{random.uniform(-0.001, 0.001):.6f}")
+        rider["lng"] = rider["lng"] + Decimal(f"{random.uniform(-0.001, 0.001):.6f}")
+        async with sem:
+            r = await client.post(
+                f"/api/riders/{rider['id']}/location",
+                json={
+                    "latitude": str(rider["lat"]),
+                    "longitude": str(rider["lng"]),
+                    "accuracy": 10.0,
+                    "heading": random.uniform(0, 360),
+                    "speed": random.uniform(0, 10),
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                },
+                headers=rider["headers"],
+            )
+            return r.status_code == 204
 
-        print("Creating orders...")
-        orders = await create_orders(db, customers, restaurants, 200)
+    outcomes = await asyncio.gather(*[_ping(r) for r in riders])
+    for ok in outcomes:
+        if ok:
+            sent += 1
+        else:
+            skipped += 1
+    return sent, skipped
 
-        print(f"Created {len(riders)} riders, {len(restaurants)} restaurants, {len(customers)} customers, {len(orders)} orders")
 
-        print("Simulating rider movement...")
-        await simulate_rider_movement(riders, 60)
+async def poll_and_accept_offers(
+    client: httpx.AsyncClient,
+    riders: list[dict],
+    concurrency: int = 20,
+    accept_rate: float = 0.85,
+) -> tuple[int, int]:
+    sem = asyncio.Semaphore(concurrency)
+    accepted = 0
+    rejected = 0
 
-        print("Simulation complete!")
+    async def _check(rider: dict) -> tuple[int, int]:
+        if not rider["connected"]:
+            return 0, 0
+        async with sem:
+            resp = await client.get(f"/api/riders/{rider['id']}/offers", headers=rider["headers"])
+            if resp.status_code != 200:
+                return 0, 0
+            offers = resp.json().get("offers", [])
+            loc_acc = 0
+            loc_rej = 0
+            for off in offers:
+                if random.random() <= accept_rate:
+                    ar = await client.post(
+                        f"/api/riders/{rider['id']}/offers/{off['offer_id']}/accept",
+                        headers=rider["headers"],
+                    )
+                    if ar.status_code == 200:
+                        loc_acc += 1
+                    else:
+                        loc_rej += 1
+            return loc_acc, loc_rej
 
-    await engine.dispose()
+    results = await asyncio.gather(*[_check(r) for r in riders])
+    for a, r in results:
+        accepted += a
+        rejected += r
+    return accepted, rejected
+
+
+async def check_sse_tracking_once(client: httpx.AsyncClient, order_item: dict) -> bool:
+    order_id = order_item["order"]["id"]
+    headers = order_item["customer"]["headers"]
+    try:
+        async with client.stream("GET", f"/api/orders/{order_id}/track", headers=headers, timeout=5.0) as resp:
+            if resp.status_code != 200:
+                return False
+            async for line in resp.aiter_lines():
+                if line.startswith("data:"):
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+async def run_simulation(
+    base_url: str,
+    num_riders: int,
+    num_restaurants: int,
+    num_customers: int,
+    num_orders: int,
+    duration_seconds: int,
+    concurrency: int,
+    use_eval_api: bool,
+    db_url: str | None,
+) -> dict:
+    async with httpx.AsyncClient(base_url=base_url, timeout=15.0) as client:
+        if use_eval_api:
+            riders, restaurants, customers = await create_actors_via_api(
+                client, num_riders, num_restaurants, num_customers
+            )
+        else:
+            if not db_url:
+                raise RuntimeError("db_url is required when use_eval_api=False")
+            riders, restaurants, customers = await create_actors_direct_db(
+                db_url, num_riders, num_restaurants, num_customers
+            )
+
+        orders = await create_orders_via_api(client, customers, restaurants, num_orders, concurrency=concurrency)
+        total_sent = 0
+        total_skipped = 0
+        total_accepted = 0
+        total_rejected = 0
+
+        ticks = max(1, duration_seconds // 5)
+        for _ in range(ticks):
+            sent, skipped = await send_gps_tick(client, riders, concurrency=concurrency)
+            acc, rej = await poll_and_accept_offers(client, riders, concurrency=concurrency)
+            total_sent += sent
+            total_skipped += skipped
+            total_accepted += acc
+            total_rejected += rej
+            if ticks > 1:
+                await asyncio.sleep(5)
+
+        sse_ok = False
+        if orders:
+            sse_ok = await check_sse_tracking_once(client, orders[0])
+
+    return {
+        "riders": len(riders),
+        "restaurants": len(restaurants),
+        "customers": len(customers),
+        "orders_created": len(orders),
+        "gps_sent": total_sent,
+        "gps_skipped_disconnected": total_skipped,
+        "offers_accepted": total_accepted,
+        "offers_failed": total_rejected,
+        "sse_check_ok": sse_ok,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Tomato Live load/smoke simulator")
+    parser.add_argument("--base-url", default=os.getenv("SIM_BASE_URL", "http://localhost:8000"))
+    parser.add_argument("--db-url", default=os.getenv("SIM_DATABASE_URL"))
+    parser.add_argument("--direct-db", action="store_true", help="Create actors directly in SIM_DATABASE_URL")
+    parser.add_argument("--riders", type=int, default=100)
+    parser.add_argument("--restaurants", type=int, default=10)
+    parser.add_argument("--customers", type=int, default=50)
+    parser.add_argument("--orders", type=int, default=200)
+    parser.add_argument("--duration", type=int, default=60)
+    parser.add_argument("--concurrency", type=int, default=20)
+    parser.add_argument("--smoke", action="store_true", help="Run small smoke profile (3 riders, 2 orders, 5s)")
+    args = parser.parse_args()
+
+    if args.smoke:
+        args.riders, args.restaurants, args.customers, args.orders, args.duration = 3, 1, 2, 2, 5
+
+    summary = asyncio.run(
+        run_simulation(
+            base_url=args.base_url,
+            num_riders=args.riders,
+            num_restaurants=args.restaurants,
+            num_customers=args.customers,
+            num_orders=args.orders,
+            duration_seconds=args.duration,
+            concurrency=args.concurrency,
+            use_eval_api=not args.direct_db,
+            db_url=args.db_url,
+        )
+    )
+    print(summary)
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
