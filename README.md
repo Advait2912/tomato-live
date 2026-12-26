@@ -4,12 +4,11 @@
 
 **Backend system for food delivery order dispatch and real-time tracking, built for India AI Open 2026 Round 2.**
 
-## Live Deployment (AWS `ap-south-1`)
+## Live Deployment
 
-- **Base URL:** `https://3.6.164.72.sslip.io` *(stable Elastic IP + Caddy Let's Encrypt HTTPS)*
-- **Health Check:** `https://3.6.164.72.sslip.io/health`
-- **Swagger / OpenAPI Docs:** `https://3.6.164.72.sslip.io/docs`
-- **Infrastructure:** Single EC2 `t3.small` (`CpuCredits=standard`, 2 GB RAM + 2 GB swap, 25 GB `gp3`), private PostgreSQL 16 + PostGIS 3.4 & Redis 7 (no public DB/Redis/API ports), `APP_ENV=production`, `DEBUG=false`, `EVAL_ENABLED=true`, `WEBHOOK_SECRET=whsec_aiopen_r2_test`.
+- **Live URL:** https://3.6.164.72.sslip.io (API Docs: `/docs` | Health: `/health`)
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for AWS infrastructure details, monthly billing breakdown, and local vs live AWS benchmark comparisons.
 
 ## Features
 
@@ -207,23 +206,6 @@ Returns JWT tokens for all actors.
 | Bonus: Rate Limiting | ✅ Implemented (actor + endpoint sliding-window buckets, aggregate IP guard) |
 
 ## Measured Latencies & Benchmarks
-
-### Live Public HTTPS AWS Stress Test (`https://3.6.164.72.sslip.io`, `t3.small`)
-
-- **Total elapsed (10× dup orders + 10× dup webhooks + 100 riders + 300 full orders):** **`27.9 s`** *(previous run: `28.26 s`)*
-- **10× concurrent duplicate orders / webhooks:** **PASS** / **PASS**
-- **Orders created → paid → `READY` → accepted → `PICKED_UP` → `DELIVERED`:** **`300 / 300`**
-- **Duplicate assignments:** **`0`** | **HTTP `429`:** **`0`** | **HTTP `5xx`:** **`0`**
-- **EC2 memory right after stress test:** `864 MiB` used / `1.0 GiB` available (`~392 MiB` across all 5 containers)
-
-| Endpoint | p50 | p95 |
-|---|---:|---:|
-| `POST /api/orders` | `194.8 ms` | `337.6 ms` |
-| `POST /api/payments/webhook` | `148.8 ms` | `294.5 ms` |
-| `POST /api/riders/:id/location` | `193.0 ms` | `386.3 ms` |
-| `GET /api/riders/:id/offers` | `156.4 ms` | `241.4 ms` |
-| `POST /api/riders/:id/offers/:offerId/accept` | `215.0 ms` | `402.6 ms` |
-| `POST /api/orders/:id/status` | `190.0 ms` | `329.3 ms` |
 
 ### Local Docker Full-Lifecycle Scaling (Create → Dispatch → Accept → Deliver)
 

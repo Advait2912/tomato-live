@@ -767,11 +767,47 @@ All benchmarks ran against real Docker **PostgreSQL 16 + PostGIS 3.4**, **Redis 
    - Uses `openai.AsyncOpenAI` tool calling strictly over read-only DB tools when `AI_PROVIDER=openai` and `AI_API_KEY` are configured, falling back honestly to deterministic read-only tool routing otherwise.
 
 ### AWS Production Deployment (`ap-south-1` Mumbai)
-- **Live URL:** `https://3.6.164.72.sslip.io` (stable Elastic IP `3.6.164.72`, Caddy Let's Encrypt HTTPS with `flush_interval -1` for unbuffered SSE).
-- **Instance:** EC2 `i-0b460316b4f6dce2f` (`t3.small`, 2 vCPU, 2 GB RAM + 2 GB swap, 25 GB `gp3`, `CpuCredits=standard` to prevent T3 Unlimited surplus CPU charges, IMDSv2 required).
-- **Network Security:** Security group allows only `22/tcp` from operator IP, `80/tcp`, and `443/tcp`. PostgreSQL (`5432`), Redis (`6379`), and FastAPI (`8000`) are strictly private inside the Docker network.
-- **Cost Control:** Monthly AWS Budget `tomato-live-monthly-cap` set at `$25/mo` (current usage `~$22/mo` on credits).
+- **Live URL:** `https://3.6.164.72.sslip.io` (stable Elastic IP `3.6.164.72`, `eipalloc-0a6856aba5d0342c2`, Caddy `2-alpine` with Let's Encrypt HTTPS and `flush_interval -1` for unbuffered SSE).
+- **Instance:** EC2 `i-0b460316b4f6dce2f` (`t3.small`, 2 vCPU, 2 GB RAM + 2 GB swapfile, 25 GB `gp3`, `CpuCredits=standard` to prevent T3 Unlimited surplus CPU charges, IMDSv2 required).
+  - *Why `t3.small` instead of `t3.medium`:* The new AWS Free Tier account restricted `t3.medium` (`InvalidParameterCombination`), whereas `t3.small` is Free-Tier-eligible and comfortably holds all 5 containers with `~1.0 GiB` RAM headroom.
+- **Network Security:** Security group allows only `22/tcp` from the operator IP, `80/tcp`, and `443/tcp`. PostgreSQL (`5432`), Redis (`6379`), and FastAPI (`8000`) are strictly private inside the Docker network.
 - **Secrets:** Fresh CSPRNG `POSTGRES_PASSWORD`, `SECRET_KEY`, and `JWT_SECRET_KEY` generated directly on EC2 in `/opt/tomato-live/.env` (`chmod 600`).
-- **Live Stress Test (`https://3.6.164.72.sslip.io`):**
-  - 10× dup orders (`PASS`), 10× dup signed webhooks (`PASS`), 100 riders (`capacity=2`), 300 full orders (`PLACED → paid → READY → dispatched → accepted → PICKED_UP → DELIVERED`) completed in **`27.9 s`** with `0` duplicates, `0` HTTP `429`, and `0` HTTP `5xx`.
-  - Post-test container footprint: `postgres` `194 MiB`, `app` `94 MiB`, `worker` `75 MiB`, `caddy` `23 MiB`, `redis` `5.8 MiB` (`1.0 GiB` host RAM still available).
+
+#### Monthly AWS Billing Estimate (`ap-south-1`, before credits)
+
+| Resource | Specification | Est. Monthly Cost |
+|---|---|---:|
+| EC2 `t3.small` | 2 vCPU, 2 GB RAM, `CpuCredits=standard` (~730 hrs/mo) | `~$16.40/mo` |
+| EBS `gp3` volume | 25 GB root storage | `~$2.28/mo` |
+| Elastic IP (IPv4) | 1 in-use public IPv4 (`$0.005/hr`) | `~$3.65/mo` |
+| Caddy / Postgres / Redis | Self-hosted in Docker on the same EC2 | `$0.00` |
+| Data transfer out | Low eval/smoke traffic (within free tier) | `~$0.00` |
+| **Estimated Total** | **Monthly budget cap `tomato-live-monthly-cap`: `$25/mo`** | **`~$22.33/mo`** |
+
+- Elastic IP costs the same as an auto-assigned public IPv4 while keeping the submission URL stable across instance stop/start cycles.
+- `CpuCredits=standard` guarantees zero surprise T3 Unlimited surplus CPU charges.
+
+#### Local vs Live AWS Performance Comparison (300 orders / 100 riders, `capacity=2`)
+
+| Environment | Total Runtime | Delivered | Dup Assignments | HTTP `429` | HTTP `5xx` | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| **Local Docker** (`verify_300_100.py`) | **`22.16 s`** | `300/300` | `0` | `0` | `0` | Loopback HTTP, host CPU/RAM, no TLS |
+| **Live AWS HTTPS** (`aws_stress.py`, run #1) | **`28.26 s`** | `300/300` | `0` | `0` | `0` | Public internet + Caddy TLS + 10× dup order/webhook tests |
+| **Live AWS HTTPS** (`aws_stress.py`, run #2) | **`27.90 s`** | `300/300` | `0` | `0` | `0` | Same suite, repeated while tailing container logs |
+
+**Live AWS per-endpoint latencies (`https://3.6.164.72.sslip.io`, run #2):**
+
+| Endpoint | p50 | p95 |
+|---|---:|---:|
+| `POST /api/orders` | `194.8 ms` | `337.6 ms` |
+| `POST /api/payments/webhook` | `148.8 ms` | `294.5 ms` |
+| `POST /api/riders/:id/location` | `193.0 ms` | `386.3 ms` |
+| `GET /api/riders/:id/offers` | `156.4 ms` | `241.4 ms` |
+| `POST /api/riders/:id/offers/:offerId/accept` | `215.0 ms` | `402.6 ms` |
+| `POST /api/orders/:id/status` | `190.0 ms` | `329.3 ms` |
+
+**Why AWS takes ~5.7–6.1 s longer than local (~26% overhead):**
+1. **Public internet RTT + TLS termination:** Every HTTP call traverses the public internet to Mumbai (`ap-south-1`) and terminates TLS in Caddy before proxying to Uvicorn, whereas local benchmarks hit `127.0.0.1` over plaintext HTTP.
+2. **Extra concurrency checks in the live script:** `aws_stress.py` also executes 10× concurrent duplicate order creation and 10× concurrent duplicate signed webhook tests before running the 300-order / 100-rider lifecycle.
+3. **Shared `t3.small` compute (2 vCPU / 2 GB RAM):** PostgreSQL/PostGIS, Redis, FastAPI, Dispatch Worker, and Caddy all share 2 burstable vCPUs on `t3.small` instead of a multi-core local dev machine.
+4. **Memory footprint remained healthy:** Post-test EC2 usage was `864 MiB` used / `1.0 GiB` available (`postgres` `194 MiB`, `app` `94 MiB`, `worker` `75 MiB`, `caddy` `23 MiB`, `redis` `5.8 MiB`, swap `4.3 MiB / 2.0 GiB`).
