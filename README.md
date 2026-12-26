@@ -8,7 +8,7 @@
 
 - **Live URL:** https://3.6.164.72.sslip.io (API Docs: `/docs` | Health: `/health`)
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for AWS infrastructure details, monthly billing breakdown, and local vs live AWS benchmark comparisons.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for AWS infrastructure details and local vs live AWS benchmark comparisons.
 
 ## Features
 

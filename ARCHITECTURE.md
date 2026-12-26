@@ -768,24 +768,15 @@ All benchmarks ran against real Docker **PostgreSQL 16 + PostGIS 3.4**, **Redis 
 
 ### AWS Production Deployment (`ap-south-1` Mumbai)
 - **Live URL:** `https://3.6.164.72.sslip.io` (stable Elastic IP `3.6.164.72`, `eipalloc-0a6856aba5d0342c2`, Caddy `2-alpine` with Let's Encrypt HTTPS and `flush_interval -1` for unbuffered SSE).
-- **Instance:** EC2 `i-0b460316b4f6dce2f` (`t3.small`, 2 vCPU, 2 GB RAM + 2 GB swapfile, 25 GB `gp3`, `CpuCredits=standard` to prevent T3 Unlimited surplus CPU charges, IMDSv2 required).
-  - *Why `t3.small` instead of `t3.medium`:* The new AWS Free Tier account restricted `t3.medium` (`InvalidParameterCombination`), whereas `t3.small` is Free-Tier-eligible and comfortably holds all 5 containers with `~1.0 GiB` RAM headroom.
+- **Instance:** EC2 `i-0b460316b4f6dce2f` (`t3.small`, 2 vCPU, 2 GB RAM + 2 GB swapfile, 25 GB `gp3`, `CpuCredits=standard`, IMDSv2 required).
+- **Running Stack (Docker Compose):**
+  - `tomato-live-caddy` (`caddy:2-alpine`): TLS termination and reverse proxy to FastAPI
+  - `tomato-live-app`: FastAPI + Uvicorn (single worker, `APP_ENV=production`, `DEBUG=false`, `EVAL_ENABLED=true`, `RATE_LIMIT_ENABLED=true`)
+  - `tomato-live-worker`: async dispatch, offer expiry, redispatch, and offline-rider worker
+  - `tomato-live-postgres`: PostgreSQL 16 + PostGIS 3.4 (private network only)
+  - `tomato-live-redis`: Redis 7 (private network only)
 - **Network Security:** Security group allows only `22/tcp` from the operator IP, `80/tcp`, and `443/tcp`. PostgreSQL (`5432`), Redis (`6379`), and FastAPI (`8000`) are strictly private inside the Docker network.
 - **Secrets:** Fresh CSPRNG `POSTGRES_PASSWORD`, `SECRET_KEY`, and `JWT_SECRET_KEY` generated directly on EC2 in `/opt/tomato-live/.env` (`chmod 600`).
-
-#### Monthly AWS Billing Estimate (`ap-south-1`, before credits)
-
-| Resource | Specification | Est. Monthly Cost |
-|---|---|---:|
-| EC2 `t3.small` | 2 vCPU, 2 GB RAM, `CpuCredits=standard` (~730 hrs/mo) | `~$16.40/mo` |
-| EBS `gp3` volume | 25 GB root storage | `~$2.28/mo` |
-| Elastic IP (IPv4) | 1 in-use public IPv4 (`$0.005/hr`) | `~$3.65/mo` |
-| Caddy / Postgres / Redis | Self-hosted in Docker on the same EC2 | `$0.00` |
-| Data transfer out | Low eval/smoke traffic (within free tier) | `~$0.00` |
-| **Estimated Total** | **Monthly budget cap `tomato-live-monthly-cap`: `$25/mo`** | **`~$22.33/mo`** |
-
-- Elastic IP costs the same as an auto-assigned public IPv4 while keeping the submission URL stable across instance stop/start cycles.
-- `CpuCredits=standard` guarantees zero surprise T3 Unlimited surplus CPU charges.
 
 #### Local vs Live AWS Performance Comparison (300 orders / 100 riders, `capacity=2`)
 
