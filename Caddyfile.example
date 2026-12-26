@@ -1,0 +1,9 @@
+# Copy to ./Caddyfile and replace the domain placeholder before running docker-compose.prod.yml.
+# Example: 3.6.164.72.sslip.io (or your own DNS domain pointing to the server).
+{$DOMAIN} {
+    reverse_proxy app:8000 {
+        # Disable buffering so Server-Sent Events (SSE) stream immediately.
+        flush_interval -1
+    }
+    encode gzip
+}

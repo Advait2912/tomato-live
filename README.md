@@ -1,182 +1,147 @@
 # Tomato Live
 
-**Tomato Live: Order Dispatch and Live Tracking Backend**
+**Order Dispatch and Live Tracking Backend — India AI Open 2026 Round 2**
 
-**Backend system for food delivery order dispatch and real-time tracking, built for India AI Open 2026 Round 2.**
+A FastAPI + PostgreSQL 16/PostGIS 3.4 + Redis 7 backend for hyperlocal food delivery dispatch, concurrency-safe offer acceptance, rider location ingestion, real-time SSE tracking with ETA updates, signed payment webhooks, and grounded AI support.
 
-## Live Deployment
+---
 
-- **Live URL:** https://3.6.164.72.sslip.io (API Docs: `/docs` | Health: `/health`)
+## Live Deployment (AWS `ap-south-1`)
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for AWS infrastructure details and local vs live AWS benchmark comparisons.
+- **Base URL:** [https://3.6.164.72.sslip.io](https://3.6.164.72.sslip.io)
+- **Health Check:** [https://3.6.164.72.sslip.io/health](https://3.6.164.72.sslip.io/health)
+- **Swagger UI:** [https://3.6.164.72.sslip.io/docs](https://3.6.164.72.sslip.io/docs)
+- **OpenAPI JSON:** [https://3.6.164.72.sslip.io/openapi.json](https://3.6.164.72.sslip.io/openapi.json)
 
-## Features
+### Production Instance & Stack
 
-- **Authentication & Authorization**: JWT-based auth with roles (customer, restaurant, rider, admin)
-- **Order State Machine**: PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED with validation
-- **Idempotent Order Creation**: Idempotency-Key header prevents duplicate orders
-- **Rider Location Ingestion**: PostGIS + Redis GEO for real-time location tracking
-- **Dispatch Engine**: Nearest available rider assignment with 30-second acceptance window
-- **Concurrency Safety**: Database-level locking, unique constraints, atomic transactions
-- **Live Tracking**: SSE endpoint for real-time rider location and order status updates
-- **ETA Calculation**: Haversine-based ETA from actual rider location
-- **Payment Webhook**: HMAC-SHA256 verified mock payment integration
-- **AI Support**: Tool-calling AI for order status, tracking, and delay reasons
-- **Evaluation Hooks**: Actor generation and offer inspection endpoints
+| Component | Configuration |
+|---|---|
+| **Compute** | Single AWS EC2 `t3.small` (`ap-south-1` Mumbai) — 2 vCPU, 2 GB RAM + 2 GB swap, 25 GB `gp3`, `CpuCredits=standard`, IMDSv2 required |
+| **TLS / Reverse Proxy** | `caddy:2-alpine` (`80/tcp`, `443/tcp`) with automatic Let's Encrypt HTTPS and `flush_interval -1` for unbuffered SSE |
+| **API Server** | FastAPI + Uvicorn (single worker, `APP_ENV=production`, `DEBUG=false`, `RATE_LIMIT_ENABLED=true`, `EVAL_ENABLED=true`) — private port `8000` |
+| **Dispatch Worker** | `python -m app.workers.dispatch_worker` — polls PostgreSQL `READY` orders, expires overdue offers, redispatches, and marks silent riders offline |
+| **Database** | `postgis/postgis:16-3.4` — authoritative store and durable dispatch work list, private port `5432` |
+| **Cache / Pub/Sub** | `redis:7-alpine` (AOF enabled) — GEO index, freshness sorted set, and cross-process SSE Pub/Sub bridge, private port `6379` |
+
+PostgreSQL, Redis, and FastAPI are **not** exposed publicly — only ports `80/tcp` and `443/tcp` are open to the internet (with SSH restricted to the operator).
+
+### Docker / Caddy Deployment Architecture
+
+```mermaid
+flowchart LR
+    Client["Client / Evaluator<br/>(HTTPS / SSE)"] -->|443 / 80| Caddy["tomato-live-caddy<br/>Caddy 2 (TLS, flush_interval -1)"]
+    subgraph Private["Private Docker Network"]
+        Caddy -->|app:8000| App["tomato-live-app<br/>FastAPI + Uvicorn (1 worker)"]
+        App <--> PG[("tomato-live-postgres<br/>PostgreSQL 16 + PostGIS 3.4<br/>(durable order work list)")]
+        App <--> RD[("tomato-live-redis<br/>Redis 7 (GEO, ZSET, Pub/Sub)")]
+        Worker["tomato-live-worker<br/>Dispatch + Expiry + Offline loops"] <--> PG
+        Worker <--> RD
+    end
+```
+
+---
+
+## Live vs Local Benchmarks
+
+### 300 Orders / 100 Riders (`capacity=2`) Full-Lifecycle Comparison
+
+Both runs execute the **identical core lifecycle workload** against a real Uvicorn server with `RateLimitMiddleware` enabled: create 100 riders (`cap=2`), 10 restaurants, and 50 customers → GPS pings → 300 orders (`PLACED` → signed `POST /api/payments/webhook` → `READY` → dispatch → offer accept → `PICKED_UP` → `DELIVERED`).
+
+| Environment | Total Runtime | Workload Scope | Delivered | Dup Assignments | HTTP `429` | HTTP `5xx` | Repro Script |
+|---|---:|---|---:|---:|---:|---:|---|
+| **Local Docker** (Dell G15, i5-13450HX, 16 logical CPUs; loopback HTTP, no TLS) | **`22.16 s`** | 300 orders / 100 riders only | `300/300` | `0` | `0` | `0` | `scripts/verify_300_100.py` |
+| **Live AWS HTTPS** (run #1, `t3.small`) | **`28.26 s`** | Same 300/100 lifecycle **+** 10× dup order & 10× dup webhook concurrency tests | `300/300` | `0` | `0` | `0` | `scripts/aws_stress.py` |
+| **Live AWS HTTPS** (run #2, `t3.small`, tailing logs) | **`27.90 s`** | Same 300/100 lifecycle **+** 10× dup order & 10× dup webhook concurrency tests | `300/300` | `0` | `0` | `0` | `scripts/aws_stress.py` |
+
+**Correctness checks verified on live AWS:**
+- `10×` concurrent duplicate order creation (same `Idempotency-Key` & payload): **PASS** (`10 × 201`, single order ID)
+- `10×` concurrent duplicate signed webhooks (same event ID): **PASS** (`1 processed`, `9 duplicate`)
+- Duplicate rider assignments: **`0`** | HTTP `429`: **`0`** | HTTP `5xx`: **`0`**
+
+**Why AWS takes ~5.7–6.1 s longer than local:**
+1. **Network RTT & TLS termination:** Every request travels over the public internet to Mumbai (`ap-south-1`) and terminates TLS in Caddy before proxying to Uvicorn; the local run uses plaintext loopback HTTP.
+2. **Additional concurrency tests:** `scripts/aws_stress.py` also runs 10× concurrent duplicate order creation and 10× concurrent duplicate signed webhook verification before the 300-order lifecycle.
+3. **Shared `t3.small` compute:** All 5 containers share 2 vCPU and 2 GB RAM (`864 MiB` used / `1.0 GiB` available right after the stress run; `postgres` `194 MiB`, `app` `94 MiB`, `worker` `75 MiB`, `caddy` `23 MiB`, `redis` `5.8 MiB`).
+
+### Live AWS Endpoint Latencies (`https://3.6.164.72.sslip.io`, run #2)
+
+| Endpoint | p50 | p95 |
+|---|---:|---:|
+| `POST /api/orders` | `194.8 ms` | `337.6 ms` |
+| `POST /api/payments/webhook` | `148.8 ms` | `294.5 ms` |
+| `POST /api/riders/:id/location` | `193.0 ms` | `386.3 ms` |
+| `GET /api/riders/:id/offers` | `156.4 ms` | `241.4 ms` |
+| `POST /api/riders/:id/offers/:offerId/accept` | `215.0 ms` | `402.6 ms` |
+| `POST /api/orders/:id/status` | `190.0 ms` | `329.3 ms` |
+
+### Local Docker Full-Lifecycle Scaling (Create → Dispatch → Accept → Deliver)
+
+| Scale | Total Runtime | Delivered | 1st Dispatch Pass | 2nd Dispatch Pass | Duplicates | Cap Violations |
+|---|---:|---:|---:|---:|---:|---:|
+| **200 orders / 100 riders** | **12.78 s** | `200/200` | `1,557.2 ms` | `116.0 ms` | `0` | `0` |
+| **500 orders / 250 riders** | **29.11 s** | `500/500` | `2,809.8 ms` | `142.3 ms` | `0` | `0` |
+| **1,000 orders / 500 riders** | **48.43 s** | `1000/1000` | `5,326.2 ms` | `282.6 ms` | `0` | `0` |
+
+### Local Dispatch Strategy Comparison (300 orders / 150 riders, `capacity=2`)
+
+| Architecture | Dispatch Time | Offered | Avg Pickup | p95 Pickup | Duplicates | Over-Cap |
+|---|---:|---:|---:|---:|---:|---:|
+| **Greedy (`conc=5`, current)** | `1,808.3 ms` | `278` | `0.565 km` | `1.560 km` | `0` | `0` |
+| **Greedy (`conc=15`)** | `2,171.1 ms` | `278` | `0.569 km` | `1.559 km` | `0` | `0` |
+| **Two-Pass Batch (hybrid)** | `1,505.9 ms` | `276` | `0.521 km` | `1.846 km` | `0` | `0` |
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for concurrency invariants, lock ordering, Redis/PostGIS design, edge-case prevention, and future scaling roadmap.
+
+---
+
+## Feature Implementation Status
+
+| Module | Status |
+|--------|--------|
+| M1: Authentication & Roles | Implemented (bcrypt, HS256 JWT, refresh token type guard, actor-based rate limiting) |
+| M2: Order State Machine & Idempotency | Implemented (user-scoped `Idempotency-Key`, canonical SHA-256 payload hash, row locking, payment-gated `PLACED → ACCEPTED`, per-transition RBAC) |
+| M3: Rider Location Ingestion | Implemented (pipelined Redis GEO + `riders:last_update` ZSET, PostGIS fallback, 60s offline loop) |
+| M4: Dispatch Engine | Implemented (`DispatchEngine`, `OfferManager`, `RedispatchService`; PostgreSQL is the durable work list; expanding search `50 → 200 → 1000`; offer accept assigns rider while keeping `READY` until explicit `PICKED_UP`) |
+| M5: Live Tracking & ETA | Implemented (SSE + Redis `PSUBSCRIBE order:*:events` cross-process bridge + Haversine ETA updates) |
+| M6: Payment Webhook | Implemented (raw-bytes HMAC-SHA256, 300s replay guard, unique `provider_event_id`) |
+| M7: AI Support | Implemented (optional `openai.AsyncOpenAI` tool calling when `AI_PROVIDER=openai` & `AI_API_KEY` are set; deterministic read-only DB tool fallback otherwise) |
+| G1: Tests & Concurrency Suite | **55/55 passing** (isolated `tomato_live_test` + Redis DB `1`) |
+| G2: Simulator | Implemented (`simulator/simulate.py` — signed webhooks, `READY → PICKED_UP → DELIVERED`, disconnects, SSE) |
+| Bonus: Rate Limiting | Implemented (JWT `sub` + endpoint class sliding-window buckets with aggregate per-IP guard) |
+
+---
 
 ## Technology Stack
 
-- **Language**: Python 3.12+
-- **Framework**: FastAPI (async)
-- **Database**: PostgreSQL 16 + PostGIS 3.4
-- **ORM**: SQLAlchemy 2.0 (async)
-- **Migrations**: Alembic
-- **Cache/Queue**: Redis 7
-- **Auth**: JWT (python-jose), bcrypt (passlib)
-- **Real-time**: Server-Sent Events (SSE)
-- **Testing**: pytest, pytest-asyncio
-- **Deployment**: Docker, Docker Compose
-- **Documentation**: OpenAPI/Swagger
+- **Language:** Python 3.12+
+- **Framework:** FastAPI (async) + Uvicorn
+- **Database:** PostgreSQL 16 + PostGIS 3.4 (authoritative state + durable dispatch work list)
+- **ORM & Migrations:** SQLAlchemy 2.0 (async) + Alembic
+- **Cache / GEO / Pub/Sub:** Redis 7 (not used as the order queue)
+- **Reverse Proxy (Prod):** Caddy 2 (automatic Let's Encrypt HTTPS, `flush_interval -1`)
+- **Auth:** JWT (`python-jose`), bcrypt (`passlib`)
+- **Real-time:** Server-Sent Events (SSE) with Redis Pub/Sub cross-process bridge
+- **Testing:** `pytest`, `pytest-asyncio`
 
-## Prerequisites
+---
 
-- Docker and Docker Compose
-- Python 3.12+ (for local development)
-- PostgreSQL 16+ with PostGIS (if running without Docker)
-
-## Installation
-
-### Using Docker (Recommended)
-
-```bash
-# Clone the repository
-git clone <repository-url>
-cd tomato-live
-
-# Copy environment file
-cp .env.example .env
-
-# Start services
-docker-compose up -d
-
-# Run migrations
-docker-compose exec app alembic upgrade head
-
-# Access API docs at http://localhost:8000/docs
-```
-
-### Local Development
-
-```bash
-# Create virtual environment
-python -m venv venv
-source venv/bin/activate
-
-# Install dependencies
-pip install -r requirements.txt
-
-# Set environment variables
-cp .env.example .env
-# Edit .env with your database/Redis URLs
-
-# Run migrations
-alembic upgrade head
-
-# Start server
-uvicorn app.main:app --reload
-
-# Start dispatch worker (separate terminal)
-python -m app.workers.dispatch_worker
-```
-
-## Environment Variables
-
-| Variable | Description | Default |
-|----------|-------------|---------|
-| `DATABASE_URL` | PostgreSQL connection string | Required |
-| `REDIS_URL` | Redis connection string | Required |
-| `SECRET_KEY` | App secret key (32+ chars) | Required |
-| `JWT_SECRET_KEY` | JWT signing key (32+ chars) | Required |
-| `WEBHOOK_SECRET` | Payment webhook secret | `whsec_aiopen_r2_test` |
-| `DISPATCH_SEARCH_RADIUS_KM` | Max distance for rider search | `5.0` |
-| `DISPATCH_OFFER_TIMEOUT_SECONDS` | Offer acceptance window | `30` |
-| `RIDER_OFFLINE_THRESHOLD_SECONDS` | Rider offline timeout | `60` |
-| `EVAL_ENABLED` | Enable evaluation endpoints | `false` |
-| `APP_ENV` | Environment (development/production/test) | `development` |
-
-## Database Migrations
-
-```bash
-# Create new migration
-alembic revision --autogenerate -m "description"
-
-# Apply migrations
-alembic upgrade head
-
-# Rollback
-alembic downgrade -1
-```
-
-## Running the Server
-
-```bash
-# Development
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
-
-# Production
-gunicorn app.main:app -w 4 -k uvicorn.workers.UvicornWorker --bind 0.0.0.0:8000
-```
-
-## Running Background Workers
-
-```bash
-# Dispatch worker (handles order assignment, offer expiry, redispatch)
-python -m app.workers.dispatch_worker
-```
-
-## Running Tests
-
-```bash
-# All tests
-pytest
-
-# Unit tests
-pytest tests/unit/
-
-# Integration tests
-pytest tests/integration/
-
-# Concurrency tests
-pytest tests/concurrency/
-
-# With coverage
-pytest --cov=app --cov-report=html
-```
-
-## API Documentation
-
-- **Swagger UI**: http://localhost:8000/docs
-- **ReDoc**: http://localhost:8000/redoc
-- **OpenAPI JSON**: http://localhost:8000/openapi.json
-
-### Required API Contract
+## Required API Contract
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| POST | `/api/orders` | Create order (Idempotency-Key header) |
-| POST | `/api/orders/:id/status` | Update order status |
-| POST | `/api/riders/:id/location` | Ingest rider location |
-| POST | `/api/riders/:id/offers/:offerId/accept` | Accept dispatch offer |
-| GET | `/api/orders/:id` | Fetch order |
-| GET | `/api/orders/:id/track` | SSE tracking endpoint |
-| POST | `/api/payments/webhook` | Payment webhook |
-| POST | `/api/support/ask` | AI support |
-| POST | `/api/eval/actors` | Generate test actors |
-| GET | `/api/riders/:id/offers` | Get rider offers |
+| `POST` | `/api/orders` | Create order (`Idempotency-Key` header) |
+| `POST` | `/api/orders/:id/status` | Transition order status (payment-gated & role-enforced) |
+| `POST` | `/api/riders/:id/location` | Ingest rider GPS location |
+| `GET` | `/api/riders/:id/offers` | List active offers for rider |
+| `POST` | `/api/riders/:id/offers/:offerId/accept` | Accept offer (assigns `rider_id`, keeps `READY` until pickup) |
+| `GET` | `/api/orders/:id` | Fetch order |
+| `GET` | `/api/orders/:id/track` | SSE live tracking & ETA stream |
+| `POST` | `/api/payments/webhook` | Signed payment webhook (`X-Signature: t=...,v1=...`) |
+| `POST` | `/api/support/ask` | Grounded AI support (optional LLM / deterministic fallback) |
+| `POST` | `/api/eval/actors` | Generate test actors (requires `EVAL_ENABLED=true`) |
 
-## Test Accounts
-
-After running `POST /api/eval/actors` (requires `EVAL_ENABLED=true`):
+### Evaluation Actors Request
 
 ```json
 {
@@ -188,82 +153,132 @@ After running `POST /api/eval/actors` (requires `EVAL_ENABLED=true`):
 }
 ```
 
-Returns JWT tokens for all actors.
+---
 
-## Feature Implementation Status
+## Running Locally
 
-| Module | Status |
-|--------|--------|
-| M1: Authentication & Roles | ✅ Implemented (bcrypt, HS256 JWT, refresh token type guard, rate limiting) |
-| M2: Order State Machine & Idempotency | ✅ Implemented (user-scoped `Idempotency-Key`, SHA-256 payload hash, row locking) |
-| M3: Rider Location Ingestion | ✅ Implemented (pipelined Redis GEO + `riders:last_update` ZSET, PostGIS fallback, 60s offline loop) |
-| M4: Dispatch Engine | ✅ Implemented (`DispatchEngine`, `OfferManager`, `RedispatchService`, next-rider redispatch) |
-| M5: Live Tracking & ETA | ✅ Implemented (SSE + Redis Pub/Sub publish + Haversine ETA updates) |
-| M6: Payment Webhook | ✅ Implemented (raw-bytes HMAC-SHA256, 300s replay guard, unique `provider_event_id`) |
-| M7: AI Support | ✅ Implemented (deterministic read-only tool calls + `delay_reason` classification) |
-| G1: Tests & Concurrency Suite | ✅ **55/55 passing** (isolated `tomato_live_test` + Redis DB `1`) |
-| G2: Simulator | ✅ Implemented (`simulator/simulate.py` — signed webhooks, `PICKED_UP` → `DELIVERED`, disconnects, SSE) |
-| Bonus: Rate Limiting | ✅ Implemented (actor + endpoint sliding-window buckets, aggregate IP guard) |
-
-## Measured Latencies & Benchmarks
-
-### Local Docker Full-Lifecycle Scaling (Create → Dispatch → Accept → Deliver)
-
-| Scale | Total Runtime | Delivered | 1st Dispatch Pass | 2nd Dispatch Pass | Duplicates | Cap Violations |
-|---|---:|---:|---:|---:|---:|---:|
-| **200 orders / 100 riders** | **12.78 s** | `200/200` | `1,557.2 ms` | `116.0 ms` | `0` | `0` |
-| **500 orders / 250 riders** | **29.11 s** | `500/500` | `2,809.8 ms` | `142.3 ms` | `0` | `0` |
-| **1,000 orders / 500 riders** | **48.43 s** | `1000/1000` | `5,326.2 ms` | `282.6 ms` | `0` | `0` |
-
-### Live Dispatch Architecture Comparison (300 orders / 150 riders, `capacity=2`)
-
-| Architecture | Dispatch Time | Offered | Avg Pickup | p95 Pickup | Duplicates | Over-Cap |
-|---|---:|---:|---:|---:|---:|---:|
-| **Greedy (`conc=5`, current)** | `1,808.3 ms` | `278` | `0.565 km` | `1.560 km` | `0` | `0` |
-| **Greedy (`conc=15`)** | `2,171.1 ms` | `278` | `0.569 km` | `1.559 km` | `0` | `0` |
-| **Two-Pass Batch (hybrid)** | `1,505.9 ms` | `276` | `0.521 km` | `1.846 km` | `0` | `0` |
-
-See [ARCHITECTURE.md](ARCHITECTURE.md) for full details on concurrency safety, edge-case prevention, Redis/PostGIS design, and scaling trade-offs.
-
-## AI Usage Log
-
-- GitHub Copilot: Code generation assistance
-- No external LLM API used for AI support (mock implementation)
-
-## Deployment
-
-### Docker (Production)
+### Docker Compose (Development)
 
 ```bash
-docker-compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+cp .env.example .env
+docker compose up -d --build
+docker compose exec app alembic upgrade head
+# Swagger UI: http://localhost:8000/docs
 ```
 
-### AWS (Example)
+### Without Docker
 
-1. **ECS Fargate** for app and worker services
-2. **RDS PostgreSQL** with PostGIS extension
-3. **ElastiCache Redis** for caching and geo
-4. **ALB** for load balancing
-5. **Secrets Manager** for credentials
+```bash
+python -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
 
-See `docs/aws-deployment.md` for detailed instructions.
+cp .env.example .env
+# Edit DATABASE_URL and REDIS_URL in .env
 
-### Simpler Alternative
+alembic upgrade head
+uvicorn app.main:app --reload
+# In a second terminal:
+python -m app.workers.dispatch_worker
+```
 
-- **Railway** / **Render** / **Fly.io** for container deployment
-- **Managed PostgreSQL** (Supabase, Neon, Railway)
-- **Managed Redis** (Upstash, Railway)
+---
+
+## Production Deployment (Docker Compose + Caddy)
+
+This repository ships the exact production compose stack, Caddy template, and environment template:
+
+- [docker-compose.prod.yml](docker-compose.prod.yml)
+- [Caddyfile.example](Caddyfile.example)
+- [.env.prod.example](.env.prod.example)
+
+```bash
+# 1. Create production env with fresh random secrets (never commit .env)
+cp .env.prod.example .env
+chmod 600 .env
+# Generate values with: openssl rand -hex 32
+
+# 2. Copy Caddyfile template (reads DOMAIN from .env)
+cp Caddyfile.example Caddyfile
+
+# 3. Build, run migrations, and start the stack
+docker compose -f docker-compose.prod.yml build app worker
+docker compose -f docker-compose.prod.yml up -d postgres redis
+docker compose -f docker-compose.prod.yml run --rm app alembic upgrade head
+docker compose -f docker-compose.prod.yml up -d app worker caddy
+```
+
+---
+
+## Running Tests & Reproducing Benchmarks
+
+### Automated Test Suite (`55/55` passing)
+
+`tests/conftest.py` enforces that pytest only runs against a dedicated `*_test` database (never `tomato_live`) and Redis DB `1`.
+
+```bash
+TEST_DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/tomato_live_test \
+TEST_REDIS_URL=redis://localhost:6379/1 \
+pytest
+```
+
+### Local Isolated 300-Order / 100-Rider Simulation
+
+```bash
+TEST_DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/tomato_live_test \
+TEST_REDIS_URL=redis://localhost:6379/1 \
+python scripts/verify_300_100.py
+```
+
+### Authorized Test / Staging HTTP Stress Benchmark
+
+Run only against an isolated or authorized test instance (never point load tests at the live submission URL):
+
+```bash
+BASE_URL=https://your-test-instance.example.com python scripts/aws_stress.py
+# Or locally:
+BASE_URL=http://127.0.0.1:8000 python scripts/aws_stress.py
+```
+
+---
+
+## Key Environment Variables
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `DATABASE_URL` | PostgreSQL asyncpg URL | Required |
+| `REDIS_URL` | Redis URL (GEO, freshness ZSET, SSE Pub/Sub) | Required |
+| `SECRET_KEY` | App secret key (32+ chars) | Required |
+| `JWT_SECRET_KEY` | JWT signing key (32+ chars) | Required |
+| `WEBHOOK_SECRET` | Payment webhook HMAC secret | `whsec_aiopen_r2_test` |
+| `EVAL_ENABLED` | Enable `POST /api/eval/actors` | `false` |
+| `RATE_LIMIT_ENABLED` | Enable actor + endpoint rate limiting | `true` |
+| `LOCATION_RATE_LIMIT_PER_MINUTE` | Per-rider GPS bucket | `60` |
+| `OFFERS_RATE_LIMIT_PER_MINUTE` | Per-rider offer polling bucket | `180` |
+| `ACTOR_RATE_LIMIT_PER_MINUTE` | General authenticated actor bucket | `600` |
+| `AGGREGATE_IP_RATE_LIMIT_PER_MINUTE` | Aggregate per-IP safety guard | `10000` |
+| `DISPATCH_SEARCH_RADIUS_KM` | Max rider search radius | `5.0` |
+| `DISPATCH_OFFER_TIMEOUT_SECONDS` | Offer acceptance window | `30` |
+| `RIDER_OFFLINE_THRESHOLD_SECONDS` | Silence before marking rider offline | `60` |
+| `AI_PROVIDER` | `mock` (deterministic read-only tools) or `openai` | `mock` |
+| `AI_API_KEY` | Optional LLM API key (only used when `AI_PROVIDER=openai`) | Empty |
+| `AI_MODEL` | Optional LLM model name | `gpt-4o-mini` |
+
+---
+
+## AI Usage Disclosure
+
+- AI coding assistants were used during development and review.
+- Runtime AI support (`POST /api/support/ask`) optionally uses `openai.AsyncOpenAI` tool calling strictly over read-only database tools when `AI_PROVIDER=openai` and `AI_API_KEY` are configured; in the default/deployed configuration (`AI_PROVIDER=mock`), it runs deterministically using those same read-only database tools with no external LLM calls.
+
+---
 
 ## Architecture
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed architecture documentation including:
-- System architecture diagram
-- Database schema
-- Concurrency control strategy
-- Dispatch lifecycle
-- Real-time tracking strategy
-- Failure handling
-
-## License
-
-MIT License - see LICENSE file for details.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for full details on:
+- Service decomposition, lock ordering, and state machines
+- Durable PostgreSQL dispatch queue semantics & concurrency control
+- Redis GEO / freshness ZSET / PostGIS fallback design
+- Cross-process SSE Pub/Sub bridge & Caddy streaming
+- Edge-case prevention matrix & failure handling
+- Reproducibility notes & future scaling roadmap

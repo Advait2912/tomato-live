@@ -245,11 +245,12 @@ PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED
 
 ### Transition Triggers
 
-- **PLACED → ACCEPTED**: Payment webhook success OR restaurant accepts
-- **ACCEPTED → READY**: Restaurant marks food ready
-- **READY → PICKED_UP**: Rider accepts offer, dispatch assigns
-- **PICKED_UP → DELIVERED**: Rider marks delivered
-- **Any → CANCELLED**: Customer/restaurant/rider cancels (with rules)
+- **PLACED → ACCEPTED**: Successful signed payment webhook (`POST /api/payments/webhook`), or `POST /api/orders/:id/status` by the restaurant **only after** a `Payment(status=SUCCEEDED)` record exists (otherwise returns `402 PAYMENT_REQUIRED`).
+- **ACCEPTED → READY**: Restaurant marks food ready.
+- **READY (assigned)**: Rider accepts a dispatch offer — this sets `order.rider_id` and reserves rider capacity while leaving `order.status == READY`.
+- **READY → PICKED_UP**: Explicit transition by the assigned rider upon physical pickup.
+- **PICKED_UP → DELIVERED**: Explicit transition by the assigned rider; releases rider capacity.
+- **CANCELLED**: Allowed for customer or restaurant (`admin` allowed any legal transition); releases rider capacity if a rider was already assigned (both `READY` and `PICKED_UP` states).
 
 ## 5. Dispatch Lifecycle
 
@@ -264,34 +265,35 @@ sequenceDiagram
     Order->>DispatchService: Order becomes READY
     DispatchService->>LocationService: Find nearest riders (5km)
     LocationService-->>DispatchService: List of eligible riders
-    loop For each rider (by distance)
+    loop For each rider (by distance, expanding search 50 -> 200 -> 1000)
         DispatchService->>Offer: Create offer (30s expiry)
-        DispatchService->>Rider: Notify (push/SSE)
+        DispatchService->>Rider: Notify (offer available via polling)
         alt Rider accepts within 30s
-            Rider->>Offer: Accept
-            Offer->>Order: PICKED_UP, assign rider
+            Rider->>Offer: Accept (atomic CAS)
+            Offer->>Order: Assign rider_id, reserve capacity (keep status READY)
             DispatchService->>Offer: Cancel other pending offers
+            Rider->>Order: Explicit READY -> PICKED_UP on physical pickup
         else Timeout
             Offer->>Offer: EXPIRED
-            DispatchService->>DispatchService: Try next rider
+            DispatchService->>DispatchService: Try next eligible rider
         end
     end
 ```
 
 ### Dispatch Guarantees
 
-1. **One order → One rider**: Unique constraint on `offers.order_id` + `status IN (PENDING, ACCEPTED)`
-2. **Capacity enforcement**: `rider.current_load < rider.capacity` checked in transaction
-3. **Concurrency safety**: `SELECT ... FOR UPDATE` on rider row during assignment
-4. **Atomic offer creation**: Single transaction creates offer, updates rider load
-5. **Expiry handling**: Background worker marks expired, triggers redispatch
+1. **PostgreSQL is the durable work list**: `DispatchWorker` polls `orders WHERE status = 'READY' AND rider_id IS NULL` using `SELECT ... FOR UPDATE SKIP LOCKED`. **Redis is not the order queue** — losing Redis never loses an order or a dispatch job.
+2. **One order → One rider**: Atomic conditional `UPDATE` on `offers` (`status='pending' AND expires_at > now`) plus locked `Order` row and cancellation of competing `pending` offers in the same transaction.
+3. **Capacity enforcement**: `rider.current_load + active_unexpired_pending_offers < rider.capacity` checked under a locked `Rider` row (`FOR UPDATE SKIP LOCKED`).
+4. **Expanding nearest-rider search**: Candidate lookup expands `50 → 200 → 1000` within `DISPATCH_SEARCH_RADIUS_KM` (stopping early when fewer than `search_limit` riders exist) so >50 ineligible or stale riders never hide a free eligible rider.
+5. **Expiry & redispatch**: Background worker bulk-expires overdue offers and re-dispatches to the next eligible rider (excluding riders with prior `expired` or `rejected` offers for the same `order_id`).
 
 ## 6. Rider Offer Lifecycle
 
 ```
-PENDING → ACCEPTED → (order PICKED_UP)
+PENDING → ACCEPTED → (order stays READY, rider_id assigned) → explicit READY → PICKED_UP
     ↓
-EXPIRED → (redispatch to next rider)
+EXPIRED → (redispatch to next eligible rider)
     ↓
 CANCELLED (when another offer accepted)
 ```
@@ -331,9 +333,9 @@ CANCELLED (when another offer accepted)
 
 ### Redis-Level Mechanisms
 
-- **GEO index**: `GEOADD riders:locations` for O(log N) nearest neighbor
-- **TTL-based expiry**: Rider locations auto-expire after 120s (2x offline threshold)
-- **Distributed locks**: `SET key value NX EX 30` for critical sections (fallback)
+- **GEO index (`riders:locations`)**: `GEOADD riders:locations` for O(log N) nearest-neighbor candidate lookup.
+- **Per-rider freshness ZSET (`riders:last_update`)**: Sorted set storing Unix timestamps per rider, pipelined with `GEOADD`. Freshness is checked via batched `ZMSCORE`, and stale riders silent >60s are explicitly marked `OFFLINE` and evicted by `DispatchWorker._offline_loop()` (every 15s) — not by a whole-key TTL.
+- **Cross-process SSE Pub/Sub (`order:{order_id}:events`)**: Best-effort broadcast bridge across API workers with `_origin` deduplication. Redis is **not** used as the durable order queue.
 
 ### Worker Concurrency
 
@@ -344,19 +346,12 @@ CANCELLED (when another offer accepted)
 
 ### Order Creation
 
-```
-Client                    Server
-  │                         │
-  ├── POST /api/orders ────►│
-  │   Idempotency-Key: K    │
-  │                         ├── SELECT * FROM idempotency_keys WHERE key = K
-  │                         │   ├─ Found → 409 CONFLICT
-  │                         │   └─ Not found → proceed
-  │                         ├── INSERT INTO orders (..., idempotency_key=K)
-  │                         ├── INSERT INTO idempotency_keys (key=K, ...)
-  │                         └── COMMIT
-  │◄── 201 Created ─────────│
-```
+Idempotency keys are **user-scoped** via composite PK `(user_id, key)` on `idempotency_keys` and unique `(customer_id, idempotency_key)` on `orders` (migration `002`), paired with a SHA-256 hash of the canonical JSON request body:
+
+- **Same user + same key + same payload:** Replays the original `201 Created` order response (safe retry).
+- **Same user + same key + different payload:** Returns `409 Conflict` (`IDEMPOTENCY_CONFLICT`).
+- **Different users + same key:** Completely independent; both succeed.
+- **Concurrent race:** Both `flush()` and `commit()` execute inside `try/except IntegrityError`, checking `constraint_name` so unrelated FK errors are never masked.
 
 ### Payment Webhook
 
@@ -386,10 +381,10 @@ Rider App → POST /api/riders/:id/location
                 │   - Full history, audit trail
                 │   - PostGIS index for complex queries
                 │
-                └── Redis (GEO index)
-                    - Real-time nearest neighbor
-                    - TTL: 120 seconds
-                    - Key: riders:locations
+                └── Redis (GEO + freshness ZSET)
+                    - Real-time nearest neighbor (riders:locations)
+                    - Per-rider Unix timestamp (riders:last_update)
+                    - Stale riders (>60s silent) evicted by offline_loop
 ```
 
 ### Query Strategy
@@ -430,12 +425,15 @@ Client                          Server
   │                               ├── Unsubscribe, cleanup queue
 ```
 
-### Connection Management
+### Connection Management & Cross-Process Bridge
 
 - Per-order subscription map: `order_id → Set[asyncio.Queue]`
 - Max queue size: 100 events (drop oldest on overflow)
 - Heartbeat: Comment line `:keepalive` every 15 seconds
-- Graceful cleanup on disconnect
+- Graceful cleanup of empty queues/locks on disconnect
+- **Short-circuit optimization:** Skips DB queries when no local SSE subscriber is attached
+- **Redis Pub/Sub bridge:** Publishes events tagged with `_origin` to `order:{order_id}:events` and runs a `PSUBSCRIBE order:*:events` listener in non-test app lifespan, ignoring self-originated events to prevent duplicates
+- **Proxy streaming:** Caddy uses `flush_interval -1` so SSE events flush immediately without buffering
 
 ### Event Types
 
@@ -528,16 +526,13 @@ TOOLS = [
 
 ### Execution Flow
 
-```
-User Question → LLM (with tools) → Tool Calls → Backend Data → LLM → Answer
-```
+- **Default / deployed (`AI_PROVIDER=mock`):** Deterministic read-only routing directly over the backend database tools (`get_order_status`, `get_rider_location`, `get_order_eta`, `classify_delay_reason`). No external LLM call is made.
+- **Optional LLM mode (`AI_PROVIDER=openai` + `AI_API_KEY`):** Uses `openai.AsyncOpenAI` tool calling strictly constrained to those same read-only database tools, falling back honestly to deterministic tool routing if the LLM is unavailable or unconfigured.
 
-### Deterministic Guarantees
+### Grounding Guarantees
 
-- Tools query actual database, never generate fake data
-- If data unavailable → explicit "unavailable" response
-- No external LLM required (mock implementation provided)
-- Modular: swap `AI_PROVIDER` to use OpenAI/Anthropic
+- All status, ETA, and delay explanations come from live PostgreSQL queries — the assistant never invents order states.
+- If order data is unavailable, it returns an explicit unavailable response.
 
 ## 14. Failure Handling
 
@@ -576,13 +571,15 @@ User Question → LLM (with tools) → Tool Calls → Backend Data → LLM → A
 | PostgreSQL | Read replicas for tracking queries |
 | Redis | Cluster mode for GEO sharding |
 
-### Performance Targets
+### Future Work / Unverified Scalability Targets
 
-- **Order creation**: < 100ms p99
-- **Location ingest**: < 50ms p99
-- **Dispatch decision**: < 200ms p99
-- **SSE latency**: < 100ms end-to-end
-- **Concurrent riders**: 10,000+ with Redis GEO
+The following targets represent **future engineering goals** beyond what has been benchmarked so far (see Section 19 & Section 21 for measured results):
+
+- **Order creation:** `< 100ms p99` (measured on `t3.small` HTTPS: `194.8 ms p50`, `337.6 ms p95`)
+- **Location ingest:** `< 50ms p99` (measured on `t3.small` HTTPS: `193.0 ms p50`, `386.3 ms p95`)
+- **Dispatch decision:** `< 200ms p99`
+- **SSE latency:** `< 100ms` end-to-end
+- **Concurrent riders:** `10,000+` with sharded Redis GEO / zone partitioning (verified locally up to `500` riders / `1,000` orders in `48.43 s`)
 
 ### Bottleneck Mitigation
 
@@ -632,13 +629,13 @@ User Question → LLM (with tools) → Tool Calls → Backend Data → LLM → A
 
 ---
 
-*Document version: 1.0*
-*Last updated: 2024-12-23*
+*Document version: 2.0 (Submission)*
+*Last updated: 2026-12-26*
 
 
 ---
 
-## 9. Hardened Runtime Architecture (Updated)
+## 17b. Hardened Runtime Architecture
 
 ### Service Decomposition
 - `DispatchEngine` (`app/services/dispatch_engine.py`): locks `READY` orders (`FOR UPDATE SKIP LOCKED`), selects nearest eligible riders accounting for `current_load + active_unexpired_pending_offers < capacity`.
@@ -667,7 +664,7 @@ PostgreSQL/PostGIS remains authoritative for rider status, history, capacity, or
 
 ## 18. Edge-Case Prevention Matrix
 
-Every critical correctness and security invariant is enforced at both the database and service layers and verified in `tests/` (`51/51` passing against isolated `tomato_live_test` + Redis DB `1`).
+Every critical correctness and security invariant is enforced at both the database and service layers and verified in `tests/` (`55/55` passing against isolated `tomato_live_test` + Redis DB `1`).
 
 | Edge Case | How Tomato Live Prevents It | Key Files |
 |---|---|---|
@@ -683,10 +680,10 @@ Every critical correctness and security invariant is enforced at both the databa
 | **Silent riders staying `ONLINE` forever** | `LocationService` records per-rider timestamps in Redis ZSET `riders:last_update` (pipelined with `GEOADD`). `DispatchWorker._offline_loop()` runs every 15s, marks riders silent >60s `OFFLINE`, and evicts them from both Redis keys. | `app/services/location_service.py`, `app/workers/dispatch_worker.py` |
 | **Redis outage** | `LocationService` logs structured warnings and falls back to PostGIS `DISTINCT ON (rider_id)` + `ST_Distance(...::geography)` (meters, not degrees). | `app/services/location_service.py` |
 | **Privilege escalation & cross-tenant access** | Public `/api/auth/register` blocks `admin`; `/api/auth/refresh` enforces `TokenData.type == "refresh"`; `require_role()` checks strict membership; `GET /api/orders/:id` and `GET /api/orders/:id/track` enforce customer/restaurant/rider ownership. | `app/api/auth.py`, `app/api/dependencies.py`, `app/api/orders.py`, `app/api/tracking.py` |
-| **SSE broadcasts with no listeners / multi-worker** | `TrackingService.broadcast_status_update()` short-circuits before querying DB when no local queue is subscribed, cleans up empty locks/queues on disconnect, and publishes to Redis channel `order:{order_id}:events`. | `app/services/tracking_service.py` |
-| **AI support inventing status** | `AISupportService` routes all answers through deterministic read-only tools (`get_order_status`, `get_rider_location`, `get_order_eta`, `classify_delay_reason`) against Postgres. | `app/services/ai_support_service.py` |
+| **SSE broadcasts with no listeners / multi-worker** | `TrackingService.broadcast_status_update()` short-circuits before querying DB when no local queue is subscribed, cleans up empty locks/queues on disconnect, publishes `_origin`-tagged events to Redis `order:{order_id}:events`, and receives cross-process updates via `PSUBSCRIBE order:*:events`. | `app/services/tracking_service.py`, `app/main.py` |
+| **AI support inventing status** | `AISupportService` routes all answers strictly through read-only DB tools (`get_order_status`, `get_rider_location`, `get_order_eta`, `classify_delay_reason`), using optional `openai.AsyncOpenAI` tool calling when configured and deterministic fallback otherwise. | `app/services/ai_support_service.py` |
 | **Eval endpoint contract mismatch** | `EvalActorsRequest` accepts both nested `{"near": {"lat", "lng"}}` (official brief) and top-level `lat`/`lng`, gated by `EVAL_ENABLED`. | `app/schemas/eval.py` |
-| **Burst / brute-force traffic** | `RateLimitMiddleware` enforces per-IP sliding-window limits with a stricter bucket on `/api/auth/*` (exempts `/health`, `/docs`, `/redoc`, `/openapi.json`). | `app/core/rate_limit.py` |
+| **Burst / brute-force traffic behind shared NAT** | `RateLimitMiddleware` uses actor + endpoint class sliding-window buckets (JWT `sub`: `location` `60/min`, `offers` `180/min`, `api` `600/min`; unauthenticated: `auth` `120/min`/IP, `eval` `600/min`/IP) plus an aggregate per-IP guard (`10000/min`), exempting `/health`, `/docs`, `/redoc`, `/openapi.json`. | `app/core/rate_limit.py`, `app/core/config.py` |
 | **Destructive tests hitting dev DB** | `tests/conftest.py` enforces `*_test` DB name and `!= tomato_live` before importing `app.*`, and points Redis to DB `1`. | `tests/conftest.py` |
 
 ---
@@ -767,24 +764,24 @@ All benchmarks ran against real Docker **PostgreSQL 16 + PostGIS 3.4**, **Redis 
    - Uses `openai.AsyncOpenAI` tool calling strictly over read-only DB tools when `AI_PROVIDER=openai` and `AI_API_KEY` are configured, falling back honestly to deterministic read-only tool routing otherwise.
 
 ### AWS Production Deployment (`ap-south-1` Mumbai)
-- **Live URL:** `https://3.6.164.72.sslip.io` (stable Elastic IP `3.6.164.72`, `eipalloc-0a6856aba5d0342c2`, Caddy `2-alpine` with Let's Encrypt HTTPS and `flush_interval -1` for unbuffered SSE).
-- **Instance:** EC2 `i-0b460316b4f6dce2f` (`t3.small`, 2 vCPU, 2 GB RAM + 2 GB swapfile, 25 GB `gp3`, `CpuCredits=standard`, IMDSv2 required).
-- **Running Stack (Docker Compose):**
+- **Live URL:** [https://3.6.164.72.sslip.io](https://3.6.164.72.sslip.io) ([`/health`](https://3.6.164.72.sslip.io/health), [`/docs`](https://3.6.164.72.sslip.io/docs), [`/openapi.json`](https://3.6.164.72.sslip.io/openapi.json))
+- **Instance:** Single AWS EC2 `t3.small` (2 vCPU, 2 GB RAM + 2 GB swapfile, 25 GB `gp3`, `CpuCredits=standard`, IMDSv2 required) behind a static Elastic IP with Caddy `2-alpine` Let's Encrypt HTTPS (`flush_interval -1` for unbuffered SSE).
+- **Running Stack (`docker-compose.prod.yml`):**
   - `tomato-live-caddy` (`caddy:2-alpine`): TLS termination and reverse proxy to FastAPI
   - `tomato-live-app`: FastAPI + Uvicorn (single worker, `APP_ENV=production`, `DEBUG=false`, `EVAL_ENABLED=true`, `RATE_LIMIT_ENABLED=true`)
-  - `tomato-live-worker`: async dispatch, offer expiry, redispatch, and offline-rider worker
-  - `tomato-live-postgres`: PostgreSQL 16 + PostGIS 3.4 (private network only)
-  - `tomato-live-redis`: Redis 7 (private network only)
-- **Network Security:** Security group allows only `22/tcp` from the operator IP, `80/tcp`, and `443/tcp`. PostgreSQL (`5432`), Redis (`6379`), and FastAPI (`8000`) are strictly private inside the Docker network.
-- **Secrets:** Fresh CSPRNG `POSTGRES_PASSWORD`, `SECRET_KEY`, and `JWT_SECRET_KEY` generated directly on EC2 in `/opt/tomato-live/.env` (`chmod 600`).
+  - `tomato-live-worker`: async dispatch, offer expiry, redispatch, and offline-rider worker (polls PostgreSQL as the durable work list)
+  - `tomato-live-postgres`: PostgreSQL 16 + PostGIS 3.4 (private Docker network only)
+  - `tomato-live-redis`: Redis 7 with AOF persistence (private Docker network only — GEO index, freshness ZSET, SSE Pub/Sub)
+- **Network Security:** Only ports `80/tcp` and `443/tcp` are open to the public internet (SSH restricted to the operator). PostgreSQL (`5432`), Redis (`6379`), and FastAPI (`8000`) are strictly private inside the Docker network.
+- **Secrets & Templates:** Fresh CSPRNG secrets generated directly on the host in `.env` (`chmod 600`, never committed). Reproducible sanitized templates are included in the repo: `docker-compose.prod.yml`, `Caddyfile.example`, and `.env.prod.example`.
 
 #### Local vs Live AWS Performance Comparison (300 orders / 100 riders, `capacity=2`)
 
-| Environment | Total Runtime | Delivered | Dup Assignments | HTTP `429` | HTTP `5xx` | Notes |
-|---|---:|---:|---:|---:|---:|---|
-| **Local Docker** (`verify_300_100.py`) | **`22.16 s`** | `300/300` | `0` | `0` | `0` | Loopback HTTP, host CPU/RAM, no TLS |
-| **Live AWS HTTPS** (`aws_stress.py`, run #1) | **`28.26 s`** | `300/300` | `0` | `0` | `0` | Public internet + Caddy TLS + 10× dup order/webhook tests |
-| **Live AWS HTTPS** (`aws_stress.py`, run #2) | **`27.90 s`** | `300/300` | `0` | `0` | `0` | Same suite, repeated while tailing container logs |
+| Environment | Total Runtime | Workload Scope | Delivered | Dup Assignments | HTTP `429` | HTTP `5xx` | Repro Script |
+|---|---:|---|---:|---:|---:|---:|---|
+| **Local Docker** (Dell G15, i5-13450HX, 16 logical CPUs; loopback HTTP, no TLS) | **`22.16 s`** | 300 orders / 100 riders lifecycle only | `300/300` | `0` | `0` | `0` | `scripts/verify_300_100.py` |
+| **Live AWS HTTPS** (run #1, `t3.small`) | **`28.26 s`** | Same 300/100 lifecycle **+** 10× dup order & 10× dup webhook tests | `300/300` | `0` | `0` | `0` | `scripts/aws_stress.py` |
+| **Live AWS HTTPS** (run #2, `t3.small`, tailing logs) | **`27.90 s`** | Same 300/100 lifecycle **+** 10× dup order & 10× dup webhook tests | `300/300` | `0` | `0` | `0` | `scripts/aws_stress.py` |
 
 **Live AWS per-endpoint latencies (`https://3.6.164.72.sslip.io`, run #2):**
 
