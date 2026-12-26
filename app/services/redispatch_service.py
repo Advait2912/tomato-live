@@ -28,6 +28,7 @@ class RedispatchService:
                 await self.db.execute(
                     select(Order.id)
                     .where(Order.status == OrderStatus.READY.value)
+                    .where(Order.rider_id.is_(None))
                     .where(Order.id.in_(expired_offer_orders))
                     .where(~Order.id.in_(active_offer_orders))
                 )

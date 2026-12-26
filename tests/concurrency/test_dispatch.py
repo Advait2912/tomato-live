@@ -42,6 +42,21 @@ async def test_dispatch_assigns_nearest_rider(client: AsyncClient, test_restaura
     )
     order_id = create_response.json()["id"]
 
+    # Record succeeded payment before restaurant marks ACCEPTED -> READY
+    from app.models.payment import Payment, PaymentStatus
+    db_session.add(
+        Payment(
+            id=str(uuid.uuid4()),
+            order_id=order_id,
+            amount=Decimal("100.00"),
+            currency="INR",
+            status=PaymentStatus.SUCCEEDED,
+            provider="mock",
+            provider_event_id=f"evt_{uuid.uuid4().hex}",
+        )
+    )
+    await db_session.commit()
+
     # Update order status to ACCEPTED then READY (required for dispatch)
     await client.post(
         f"/api/orders/{order_id}/status",

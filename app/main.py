@@ -12,6 +12,7 @@ from app.core.exceptions import (
 )
 from app.core.logging import configure_logging, get_logger
 from app.core.rate_limit import RateLimitMiddleware
+from app.services.tracking_service import start_pubsub_listener, stop_pubsub_listener
 from app.api import orders, riders, payments, support, evaluation, auth, tracking
 
 settings = get_settings()
@@ -23,7 +24,11 @@ async def lifespan(app: FastAPI):
     configure_logging()
     logger.info("Starting Tomato Live application", env=settings.APP_ENV)
     await init_db()
+    if settings.APP_ENV != "test":
+        start_pubsub_listener()
     yield
+    if settings.APP_ENV != "test":
+        await stop_pubsub_listener()
     logger.info("Shutting down Tomato Live application")
     await close_db()
 

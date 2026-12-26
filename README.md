@@ -2,7 +2,14 @@
 
 **Tomato Live: Order Dispatch and Live Tracking Backend**
 
-Backend system for food delivery order dispatch and real-time tracking, built for India AI Open 2026 Round 2.
+**Backend system for food delivery order dispatch and real-time tracking, built for India AI Open 2026 Round 2.**
+
+## Live Deployment (AWS `ap-south-1`)
+
+- **Base URL:** `https://3.6.164.72.sslip.io` *(stable Elastic IP + Caddy Let's Encrypt HTTPS)*
+- **Health Check:** `https://3.6.164.72.sslip.io/health`
+- **Swagger / OpenAPI Docs:** `https://3.6.164.72.sslip.io/docs`
+- **Infrastructure:** Single EC2 `t3.small` (`CpuCredits=standard`, 2 GB RAM + 2 GB swap, 25 GB `gp3`), private PostgreSQL 16 + PostGIS 3.4 & Redis 7 (no public DB/Redis/API ports), `APP_ENV=production`, `DEBUG=false`, `EVAL_ENABLED=true`, `WEBHOOK_SECRET=whsec_aiopen_r2_test`.
 
 ## Features
 
@@ -195,15 +202,30 @@ Returns JWT tokens for all actors.
 | M5: Live Tracking & ETA | ✅ Implemented (SSE + Redis Pub/Sub publish + Haversine ETA updates) |
 | M6: Payment Webhook | ✅ Implemented (raw-bytes HMAC-SHA256, 300s replay guard, unique `provider_event_id`) |
 | M7: AI Support | ✅ Implemented (deterministic read-only tool calls + `delay_reason` classification) |
-| G1: Tests & Concurrency Suite | ✅ **51/51 passing** (isolated `tomato_live_test` + Redis DB `1`) |
-| G2: Simulator | ✅ Implemented (`simulator/simulate.py` — 200 orders / 100 riders, disconnects, SSE) |
-| Bonus: Rate Limiting | ✅ Implemented (per-IP sliding-window middleware, stricter `/api/auth/*` bucket) |
+| G1: Tests & Concurrency Suite | ✅ **55/55 passing** (isolated `tomato_live_test` + Redis DB `1`) |
+| G2: Simulator | ✅ Implemented (`simulator/simulate.py` — signed webhooks, `PICKED_UP` → `DELIVERED`, disconnects, SSE) |
+| Bonus: Rate Limiting | ✅ Implemented (actor + endpoint sliding-window buckets, aggregate IP guard) |
 
 ## Measured Latencies & Benchmarks
 
-Verified against real Docker PostgreSQL 16 + PostGIS 3.4, Redis 7, and Uvicorn (`APP_ENV=production`, `DEBUG=false`, `AsyncAdaptedQueuePool`, isolated `tomato_live_test` + Redis DB `1`).
+### Live Public HTTPS AWS Stress Test (`https://3.6.164.72.sslip.io`, `t3.small`)
 
-### Full-Lifecycle Scaling (Create → Dispatch → Accept → Deliver)
+- **Total elapsed (10× dup orders + 10× dup webhooks + 100 riders + 300 full orders):** **`27.9 s`** *(previous run: `28.26 s`)*
+- **10× concurrent duplicate orders / webhooks:** **PASS** / **PASS**
+- **Orders created → paid → `READY` → accepted → `PICKED_UP` → `DELIVERED`:** **`300 / 300`**
+- **Duplicate assignments:** **`0`** | **HTTP `429`:** **`0`** | **HTTP `5xx`:** **`0`**
+- **EC2 memory right after stress test:** `864 MiB` used / `1.0 GiB` available (`~392 MiB` across all 5 containers)
+
+| Endpoint | p50 | p95 |
+|---|---:|---:|
+| `POST /api/orders` | `194.8 ms` | `337.6 ms` |
+| `POST /api/payments/webhook` | `148.8 ms` | `294.5 ms` |
+| `POST /api/riders/:id/location` | `193.0 ms` | `386.3 ms` |
+| `GET /api/riders/:id/offers` | `156.4 ms` | `241.4 ms` |
+| `POST /api/riders/:id/offers/:offerId/accept` | `215.0 ms` | `402.6 ms` |
+| `POST /api/orders/:id/status` | `190.0 ms` | `329.3 ms` |
+
+### Local Docker Full-Lifecycle Scaling (Create → Dispatch → Accept → Deliver)
 
 | Scale | Total Runtime | Delivered | 1st Dispatch Pass | 2nd Dispatch Pass | Duplicates | Cap Violations |
 |---|---:|---:|---:|---:|---:|---:|

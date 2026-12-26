@@ -24,11 +24,15 @@ class DispatchEngine:
         self.offer_manager = OfferManager(db)
 
     async def dispatch_order(self, order_id: str) -> bool:
-        """Lock a READY order with SKIP LOCKED and offer it to the nearest eligible rider."""
+        """Lock an unassigned READY order with SKIP LOCKED and offer it to the nearest eligible rider."""
         order = (
             await self.db.execute(
                 select(Order)
-                .where(Order.id == order_id, Order.status == OrderStatus.READY.value)
+                .where(
+                    Order.id == order_id,
+                    Order.status == OrderStatus.READY.value,
+                    Order.rider_id.is_(None),
+                )
                 .with_for_update(skip_locked=True)
             )
         ).scalar_one_or_none()
@@ -54,22 +58,13 @@ class DispatchEngine:
         return False
 
     async def find_eligible_riders(self, order: Order) -> List[Rider]:
-        """Return ONLINE riders with free effective capacity, ordered nearest-first."""
-        nearby = await self.location_service.get_nearest_riders(
-            order.pickup_lat,
-            order.pickup_lng,
-            settings.DISPATCH_SEARCH_RADIUS_KM,
-            limit=20,
-        )
-        if not nearby:
-            return []
+        """Return ONLINE riders with free effective capacity, ordered nearest-first.
 
-        rider_ids = [r["rider_id"] for r in nearby]
-        distance_rank = {rid: idx for idx, rid in enumerate(rider_ids)}
+        Expands the candidate limit within DISPATCH_SEARCH_RADIUS_KM so that >20
+        nearby ineligible (full/offline/prior-failed) riders never hide a free
+        eligible rider further out inside the radius.
+        """
         now = datetime.now(timezone.utc)
-
-        # Exclude riders who already timed out or rejected this exact order so
-        # redispatch moves to the next nearest eligible rider.
         prior_failed_riders = set(
             (
                 await self.db.execute(
@@ -80,32 +75,52 @@ class DispatchEngine:
                 )
             ).scalars().all()
         )
-        candidate_ids = [rid for rid in rider_ids if rid not in prior_failed_riders]
-        if not candidate_ids:
-            return []
 
-        pending_counts_result = await self.db.execute(
-            select(Offer.rider_id, func.count(Offer.id))
-            .where(
-                Offer.rider_id.in_(candidate_ids),
-                Offer.status == OfferStatus.PENDING.value,
-                Offer.expires_at > now,
+        # Expand search window progressively until eligible riders are found or radius exhausted
+        for search_limit in (50, 200, 1000):
+            nearby = await self.location_service.get_nearest_riders(
+                order.pickup_lat,
+                order.pickup_lng,
+                settings.DISPATCH_SEARCH_RADIUS_KM,
+                limit=search_limit,
             )
-            .group_by(Offer.rider_id)
-        )
-        pending_counts = {row[0]: int(row[1]) for row in pending_counts_result.all()}
+            if not nearby:
+                return []
 
-        riders = [
-            r
-            for r in (
-                await self.db.execute(
-                    select(Rider)
-                    .where(Rider.id.in_(candidate_ids))
-                    .where(Rider.status == RiderStatus.ONLINE.value)
-                    .where(Rider.current_load < Rider.capacity)
+            rider_ids = [r["rider_id"] for r in nearby]
+            distance_rank = {rid: idx for idx, rid in enumerate(rider_ids)}
+            candidate_ids = [rid for rid in rider_ids if rid not in prior_failed_riders]
+
+            if candidate_ids:
+                pending_counts_result = await self.db.execute(
+                    select(Offer.rider_id, func.count(Offer.id))
+                    .where(
+                        Offer.rider_id.in_(candidate_ids),
+                        Offer.status == OfferStatus.PENDING.value,
+                        Offer.expires_at > now,
+                    )
+                    .group_by(Offer.rider_id)
                 )
-            ).scalars().all()
-            if (r.current_load + pending_counts.get(r.id, 0)) < r.capacity
-        ]
-        riders.sort(key=lambda r: distance_rank.get(r.id, len(rider_ids)))
-        return riders
+                pending_counts = {row[0]: int(row[1]) for row in pending_counts_result.all()}
+
+                riders = [
+                    r
+                    for r in (
+                        await self.db.execute(
+                            select(Rider)
+                            .where(Rider.id.in_(candidate_ids))
+                            .where(Rider.status == RiderStatus.ONLINE.value)
+                            .where(Rider.current_load < Rider.capacity)
+                        )
+                    ).scalars().all()
+                    if (r.current_load + pending_counts.get(r.id, 0)) < r.capacity
+                ]
+                if riders:
+                    riders.sort(key=lambda r: distance_rank.get(r.id, len(rider_ids)))
+                    return riders
+
+            # No eligible riders in this batch; stop if Redis/PostGIS returned everything in radius
+            if len(nearby) < search_limit:
+                return []
+
+        return []

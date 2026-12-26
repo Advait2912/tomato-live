@@ -134,7 +134,7 @@ async def test_full_end_to_end_order_lifecycle(
     assert r_ready.status_code == 200
     assert q.get_nowait()["status"] == "READY"
 
-    # 7. Real dispatch worker assigns offer -> rider polls & accepts -> SSE receives PICKED_UP
+    # 7. Real dispatch worker assigns offer -> rider accepts (assigned, still READY) -> explicitly picks up
     worker = DispatchWorker()
     with patch("app.workers.dispatch_worker.async_session_maker", test_session_factory):
         await worker._process_ready_orders()
@@ -142,7 +142,13 @@ async def test_full_end_to_end_order_lifecycle(
     offers = (await client.get(f"/api/riders/{rider_id}/offers", headers=rider_hdr)).json()["offers"]
     assert len(offers) == 1
     r_acc = await client.post(f"/api/riders/{rider_id}/offers/{offers[0]['offer_id']}/accept", headers=rider_hdr)
-    assert r_acc.status_code == 200 and r_acc.json()["status"] == "PICKED_UP"
+    assert r_acc.status_code == 200
+    assert r_acc.json()["status"] == "READY"
+    assert r_acc.json()["rider_id"] == rider_id
+    assert q.get_nowait()["status"] == "READY"
+
+    r_pick = await client.post(f"/api/orders/{order_id}/status", json={"status": "PICKED_UP"}, headers=rider_hdr)
+    assert r_pick.status_code == 200 and r_pick.json()["status"] == "PICKED_UP"
     assert q.get_nowait()["status"] == "PICKED_UP"
 
     # 8. GPS update updates OrderTracking + pushes location_update with ETA to SSE subscriber

@@ -742,3 +742,36 @@ All benchmarks ran against real Docker **PostgreSQL 16 + PostGIS 3.4**, **Redis 
 ### Docker Notes
 - `docker-compose.yml` defines the base stack (`postgres`, `redis`, `app`, `worker`) with `DEBUG=false`, non-root `appuser`, HTTP healthcheck on `app`, and a Python `/proc` process healthcheck on `worker`.
 - `docker-compose.override.yml` is gitignored and reserved for local-only dev overrides. For production/AWS, run `docker compose -f docker-compose.yml up -d --build`.
+
+
+---
+
+## 21. Pre-Submission Audit Fixes & Live AWS Deployment
+
+### Pre-Submission Fixes Verified (`55/55` pytest passing on `tomato_live_test`)
+1. **Payment Gating & Per-Transition RBAC (`app/api/orders.py`, `app/core/exceptions.py`):**
+   - `PLACED → ACCEPTED` via `POST /api/orders/:id/status` requires a `Payment(status=SUCCEEDED)` record; unpaid attempts return `402 PAYMENT_REQUIRED`.
+   - Enforces per-transition role permissions: `ACCEPTED`/`READY` → restaurant, `PICKED_UP`/`DELIVERED` → assigned rider, `CANCELLED` → customer or restaurant (`admin` allowed any legal transition).
+   - `simulator/simulate.py` pays via signed mock `POST /api/payments/webhook` and explicitly transitions `READY → PICKED_UP → DELIVERED`.
+2. **Offer Acceptance vs Physical Pickup (`app/services/offer_manager.py`, `app/api/orders.py`):**
+   - Offer acceptance assigns `order.rider_id` and reserves rider capacity while leaving `order.status == READY` until the rider transitions `READY → PICKED_UP`.
+   - Cancelling an assigned `READY` order or finishing a `PICKED_UP` order releases rider capacity via `RiderStateMachine.complete_order()`.
+3. **Expanding Dispatch Search (`app/services/dispatch_engine.py`, `app/workers/dispatch_worker.py`, `app/services/redispatch_service.py`):**
+   - Progressively expands candidate limit (`50 → 200 → 1000` within `DISPATCH_SEARCH_RADIUS_KM`) so >50 ineligible (full/offline/stale) nearby riders never hide a free eligible rider inside the radius.
+   - Verified with `test_dispatch_expands_past_50_ineligible_and_stale_riders` (40 full + 10 offline + 5 stale → selects rider #56).
+4. **Actor- & Endpoint-Aware Rate Limiting (`app/core/rate_limit.py`, `app/core/config.py`):**
+   - Authenticated traffic is bucketed by JWT `sub` + endpoint class (`location`: `60/min`, `offers`: `180/min`, `api`: `600/min`, `auth`: `120/min`/IP, `eval`: `600/min`/IP) plus an aggregate per-IP guard (`10000/min`), allowing 100+ riders behind one evaluator/NAT IP with zero false `429`s.
+5. **Cross-Process SSE Pub/Sub Bridge (`app/services/tracking_service.py`, `app/main.py`):**
+   - Publishes events tagged with `_origin` to `order:{order_id}:events` and runs a `PSUBSCRIBE order:*:events` listener in non-test lifespan (ignoring self-originated events to prevent duplicates).
+6. **AI Support LLM Tool-Calling Path (`app/services/ai_support_service.py`):**
+   - Uses `openai.AsyncOpenAI` tool calling strictly over read-only DB tools when `AI_PROVIDER=openai` and `AI_API_KEY` are configured, falling back honestly to deterministic read-only tool routing otherwise.
+
+### AWS Production Deployment (`ap-south-1` Mumbai)
+- **Live URL:** `https://3.6.164.72.sslip.io` (stable Elastic IP `3.6.164.72`, Caddy Let's Encrypt HTTPS with `flush_interval -1` for unbuffered SSE).
+- **Instance:** EC2 `i-0b460316b4f6dce2f` (`t3.small`, 2 vCPU, 2 GB RAM + 2 GB swap, 25 GB `gp3`, `CpuCredits=standard` to prevent T3 Unlimited surplus CPU charges, IMDSv2 required).
+- **Network Security:** Security group allows only `22/tcp` from operator IP, `80/tcp`, and `443/tcp`. PostgreSQL (`5432`), Redis (`6379`), and FastAPI (`8000`) are strictly private inside the Docker network.
+- **Cost Control:** Monthly AWS Budget `tomato-live-monthly-cap` set at `$25/mo` (current usage `~$22/mo` on credits).
+- **Secrets:** Fresh CSPRNG `POSTGRES_PASSWORD`, `SECRET_KEY`, and `JWT_SECRET_KEY` generated directly on EC2 in `/opt/tomato-live/.env` (`chmod 600`).
+- **Live Stress Test (`https://3.6.164.72.sslip.io`):**
+  - 10× dup orders (`PASS`), 10× dup signed webhooks (`PASS`), 100 riders (`capacity=2`), 300 full orders (`PLACED → paid → READY → dispatched → accepted → PICKED_UP → DELIVERED`) completed in **`27.9 s`** with `0` duplicates, `0` HTTP `429`, and `0` HTTP `5xx`.
+  - Post-test container footprint: `postgres` `194 MiB`, `app` `94 MiB`, `worker` `75 MiB`, `caddy` `23 MiB`, `redis` `5.8 MiB` (`1.0 GiB` host RAM still available).

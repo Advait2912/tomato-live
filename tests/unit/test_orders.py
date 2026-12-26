@@ -137,7 +137,11 @@ async def test_get_order(client: AsyncClient, auth_headers_customer: dict, test_
 
 
 @pytest.mark.asyncio
-async def test_update_order_status_restaurant(client: AsyncClient, auth_headers_restaurant: dict, auth_headers_customer: dict, test_restaurant: User):
+async def test_update_order_status_restaurant(
+    client: AsyncClient, db_session, auth_headers_restaurant: dict, auth_headers_customer: dict, test_restaurant: User
+):
+    from app.models.payment import Payment, PaymentStatus
+
     idempotency_key = str(uuid.uuid4())
     create_response = await client.post(
         "/api/orders",
@@ -155,6 +159,29 @@ async def test_update_order_status_restaurant(client: AsyncClient, auth_headers_
         headers={**auth_headers_customer, "Idempotency-Key": idempotency_key},
     )
     order_id = create_response.json()["id"]
+
+    # Unpaid manual acceptance must be rejected
+    unpaid = await client.post(
+        f"/api/orders/{order_id}/status",
+        json={"status": "ACCEPTED"},
+        headers=auth_headers_restaurant,
+    )
+    assert unpaid.status_code == 402
+    assert unpaid.json()["code"] == "PAYMENT_REQUIRED"
+
+    # Once payment succeeds, restaurant may transition PLACED -> ACCEPTED
+    db_session.add(
+        Payment(
+            id=str(uuid.uuid4()),
+            order_id=order_id,
+            amount=Decimal("100.00"),
+            currency="INR",
+            status=PaymentStatus.SUCCEEDED,
+            provider="mock",
+            provider_event_id=f"evt_{uuid.uuid4().hex}",
+        )
+    )
+    await db_session.commit()
 
     response = await client.post(
         f"/api/orders/{order_id}/status",
@@ -185,9 +212,10 @@ async def test_invalid_state_transition(client: AsyncClient, auth_headers_restau
     )
     order_id = create_response.json()["id"]
 
+    # Restaurant is allowed to mark READY, so PLACED -> READY hits INVALID_STATE_TRANSITION (409)
     response = await client.post(
         f"/api/orders/{order_id}/status",
-        json={"status": "DELIVERED"},
+        json={"status": "READY"},
         headers=auth_headers_restaurant,
     )
     assert response.status_code == 409

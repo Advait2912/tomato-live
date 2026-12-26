@@ -5,8 +5,12 @@ rider disconnect/reconnect, offer acceptance, expiry/retry, and SSE tracking.
 """
 import argparse
 import asyncio
+import hashlib
+import hmac
+import json
 import os
 import random
+import time
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -172,13 +176,21 @@ async def create_actors_direct_db(
     return riders, restaurants, customers
 
 
+def _sign_webhook(raw_body: bytes, secret: str) -> str:
+    ts = int(time.time())
+    sig = hmac.new(secret.encode("utf-8"), f"{ts}.".encode("utf-8") + raw_body, hashlib.sha256).hexdigest()
+    return f"t={ts},v1={sig}"
+
+
 async def create_orders_via_api(
     client: httpx.AsyncClient,
     customers: list[dict],
     restaurants: list[dict],
     count: int,
     concurrency: int = 20,
+    webhook_secret: str | None = None,
 ) -> list[dict]:
+    secret = webhook_secret or os.getenv("WEBHOOK_SECRET", "whsec_aiopen_r2_test")
     sem = asyncio.Semaphore(concurrency)
     created: list[dict] = []
 
@@ -187,13 +199,14 @@ async def create_orders_via_api(
         restaurant = random.choice(restaurants)
         p_lat, p_lng = random_location()
         d_lat, d_lng = random_location()
+        total_amount = round(random.uniform(50, 500), 2)
         idem_key = f"sim-{uuid.uuid4().hex}"
         async with sem:
             r = await client.post(
                 "/api/orders",
                 json={
                     "restaurant_id": restaurant["id"],
-                    "total": f"{random.uniform(50, 500):.2f}",
+                    "total": f"{total_amount:.2f}",
                     "currency": "INR",
                     "pickup_lat": str(p_lat),
                     "pickup_lng": str(p_lng),
@@ -207,15 +220,29 @@ async def create_orders_via_api(
             if r.status_code != 201:
                 return None
             order = r.json()
-            for st in ("ACCEPTED", "READY"):
-                sr = await client.post(
-                    f"/api/orders/{order['id']}/status",
-                    json={"status": st},
-                    headers=restaurant["headers"],
-                )
-                if sr.status_code != 200:
-                    return None
-                order = sr.json()
+            # Pay via signed mock payment webhook before restaurant READY transition
+            wh_body = json.dumps(
+                {
+                    "id": f"sim_evt_{uuid.uuid4().hex}",
+                    "type": "payment.succeeded",
+                    "data": {"order_id": order["id"], "amount": total_amount},
+                }
+            ).encode("utf-8")
+            wr = await client.post(
+                "/api/payments/webhook",
+                content=wh_body,
+                headers={"Content-Type": "application/json", "X-Signature": _sign_webhook(wh_body, secret)},
+            )
+            if wr.status_code != 200:
+                return None
+            sr = await client.post(
+                f"/api/orders/{order['id']}/status",
+                json={"status": "READY"},
+                headers=restaurant["headers"],
+            )
+            if sr.status_code != 200:
+                return None
+            order = sr.json()
             return {"order": order, "customer": customer, "restaurant": restaurant}
 
     results = await asyncio.gather(*[_one(i) for i in range(count)])
@@ -299,6 +326,14 @@ async def poll_and_accept_offers(
                     )
                     if ar.status_code == 200:
                         loc_acc += 1
+                        # Explicitly transition READY -> PICKED_UP after assignment
+                        pr = await client.post(
+                            f"/api/orders/{off['order_id']}/status",
+                            json={"status": "PICKED_UP"},
+                            headers=rider["headers"],
+                        )
+                        if pr.status_code == 200:
+                            rider.setdefault("in_flight_orders", []).append(off["order_id"])
                     else:
                         loc_rej += 1
             return loc_acc, loc_rej
@@ -308,6 +343,48 @@ async def poll_and_accept_offers(
         accepted += a
         rejected += r
     return accepted, rejected
+
+
+async def complete_deliveries(
+    client: httpx.AsyncClient,
+    riders: list[dict],
+    concurrency: int = 20,
+) -> tuple[int, int]:
+    """Transition in-flight PICKED_UP orders to DELIVERED so riders release capacity."""
+    sem = asyncio.Semaphore(concurrency)
+    delivered = 0
+    failed = 0
+
+    async def _deliver_one(rider: dict, order_id: str) -> bool:
+        async with sem:
+            dr = await client.post(
+                f"/api/orders/{order_id}/status",
+                json={"status": "DELIVERED"},
+                headers=rider["headers"],
+            )
+            return dr.status_code == 200
+
+    tasks = []
+    pairs = []
+    for rider in riders:
+        in_flight = rider.get("in_flight_orders", [])
+        if not in_flight:
+            continue
+        for oid in list(in_flight):
+            tasks.append(_deliver_one(rider, oid))
+            pairs.append((rider, oid))
+
+    if not tasks:
+        return 0, 0
+
+    outcomes = await asyncio.gather(*tasks)
+    for (rider, oid), ok in zip(pairs, outcomes):
+        if ok:
+            delivered += 1
+            rider["in_flight_orders"].remove(oid)
+        else:
+            failed += 1
+    return delivered, failed
 
 
 async def check_sse_tracking_once(client: httpx.AsyncClient, order_item: dict) -> bool:
@@ -353,15 +430,20 @@ async def run_simulation(
         total_skipped = 0
         total_accepted = 0
         total_rejected = 0
+        total_delivered = 0
+        total_delivery_failed = 0
 
         ticks = max(1, duration_seconds // 5)
         for _ in range(ticks):
             sent, skipped = await send_gps_tick(client, riders, concurrency=concurrency)
             acc, rej = await poll_and_accept_offers(client, riders, concurrency=concurrency)
+            deliv, deliv_fail = await complete_deliveries(client, riders, concurrency=concurrency)
             total_sent += sent
             total_skipped += skipped
             total_accepted += acc
             total_rejected += rej
+            total_delivered += deliv
+            total_delivery_failed += deliv_fail
             if ticks > 1:
                 await asyncio.sleep(5)
 
@@ -378,6 +460,8 @@ async def run_simulation(
         "gps_skipped_disconnected": total_skipped,
         "offers_accepted": total_accepted,
         "offers_failed": total_rejected,
+        "orders_delivered": total_delivered,
+        "delivery_failed": total_delivery_failed,
         "sse_check_ok": sse_ok,
     }
 

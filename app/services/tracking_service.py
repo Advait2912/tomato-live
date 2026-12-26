@@ -1,5 +1,6 @@
 import asyncio
 import json
+import uuid
 from datetime import datetime, timezone
 from typing import Optional, Dict, Set
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,15 +17,87 @@ from app.services.location_service import _get_redis_client
 logger = get_logger(__name__)
 
 # Process-wide subscription registry for fast local SSE fan-out.
-# Events are also published to Redis channel `order:{order_id}:events` so
-# multi-worker deployments can bridge updates across processes via Pub/Sub.
+# Events are also published to Redis channel `order:{order_id}:events` tagged
+# with `_origin` so remote workers deliver them without duplicating local events.
+_PROCESS_ID = uuid.uuid4().hex
 _subscriptions: Dict[str, Set[asyncio.Queue]] = {}
 _locks: Dict[str, asyncio.Lock] = {}
+_pubsub_task: Optional[asyncio.Task] = None
 
 
 def order_events_channel(order_id: str) -> str:
     """Return the Redis Pub/Sub channel name for an order's live events."""
     return f"order:{order_id}:events"
+
+
+async def _fanout_local(order_id: str, event: dict) -> None:
+    lock = _locks.get(order_id)
+    if lock is None:
+        return
+    async with lock:
+        if order_id not in _subscriptions:
+            return
+        dead_queues = set()
+        for queue in _subscriptions[order_id]:
+            try:
+                queue.put_nowait(event)
+            except asyncio.QueueFull:
+                dead_queues.add(queue)
+        for dead_queue in dead_queues:
+            _subscriptions[order_id].discard(dead_queue)
+        if not _subscriptions[order_id]:
+            del _subscriptions[order_id]
+            _locks.pop(order_id, None)
+
+
+async def _pubsub_listener_loop() -> None:
+    """Subscribe to `order:*:events` and forward remote events to local SSE queues."""
+    redis_client = _get_redis_client(get_settings().REDIS_URL)
+    pubsub = redis_client.pubsub()
+    try:
+        await pubsub.psubscribe("order:*:events")
+        while True:
+            msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
+            if not msg or msg.get("type") != "pmessage":
+                await asyncio.sleep(0.05)
+                continue
+            try:
+                data = json.loads(msg["data"])
+            except Exception:
+                continue
+            if data.get("_origin") == _PROCESS_ID:
+                continue
+            data.pop("_origin", None)
+            oid = data.get("order_id")
+            if oid:
+                await _fanout_local(oid, data)
+    except asyncio.CancelledError:
+        pass
+    except Exception as exc:
+        logger.warning("Redis Pub/Sub listener stopped", error=str(exc))
+    finally:
+        try:
+            await pubsub.punsubscribe("order:*:events")
+            await pubsub.aclose()
+        except Exception:
+            pass
+
+
+def start_pubsub_listener() -> None:
+    global _pubsub_task
+    if _pubsub_task is None or _pubsub_task.done():
+        _pubsub_task = asyncio.create_task(_pubsub_listener_loop())
+
+
+async def stop_pubsub_listener() -> None:
+    global _pubsub_task
+    if _pubsub_task is not None and not _pubsub_task.done():
+        _pubsub_task.cancel()
+        try:
+            await _pubsub_task
+        except asyncio.CancelledError:
+            pass
+    _pubsub_task = None
 
 
 class TrackingService:
@@ -156,7 +229,8 @@ class TrackingService:
     async def _publish_redis_event(self, order_id: str, event: dict) -> None:
         try:
             redis_client = _get_redis_client(get_settings().REDIS_URL)
-            await redis_client.publish(order_events_channel(order_id), json.dumps(event, default=str))
+            envelope = {**event, "_origin": _PROCESS_ID}
+            await redis_client.publish(order_events_channel(order_id), json.dumps(envelope, default=str))
         except Exception as exc:
             logger.warning("Redis Pub/Sub publish failed", order_id=order_id, error=str(exc))
 

@@ -249,13 +249,16 @@ async def test_p5_delivery_releases_capacity_and_re_enables_rider(
         assert await DispatchService(s).dispatch_order(o1) is True
         off1_id = (await s.execute(select(Offer.id).where(Offer.order_id == o1))).scalar_one()
 
-    # Accept o1 -> rider becomes BUSY (load=1/1)
+    # Accept o1 -> rider assigned (load=1/1, BUSY), order stays READY until explicit PICKED_UP
     r_acc = await client.post(f"/api/riders/{rider_id}/offers/{off1_id}/accept", headers=hdr)
     assert r_acc.status_code == 200
+    assert r_acc.json()["status"] == "READY"
+    assert r_acc.json()["rider_id"] == rider_id
     async with test_session_factory() as s:
         assert await DispatchService(s).dispatch_order(o2) is False
 
-    # Deliver o1 -> rider load drops 1->0 and status BUSY->ONLINE
+    # Rider explicitly marks PICKED_UP, then DELIVERED
+    assert (await client.post(f"/api/orders/{o1}/status", json={"status": "PICKED_UP"}, headers=hdr)).status_code == 200
     r_del = await client.post(f"/api/orders/{o1}/status", json={"status": "DELIVERED"}, headers=hdr)
     assert r_del.status_code == 200
 

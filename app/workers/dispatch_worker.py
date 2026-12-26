@@ -57,7 +57,7 @@ class DispatchWorker:
             query = text("""
                 SELECT o.id FROM orders o
                 LEFT JOIN offers off ON off.order_id = o.id AND off.status IN ('pending', 'accepted')
-                WHERE o.status = 'READY' AND off.id IS NULL
+                WHERE o.status = 'READY' AND o.rider_id IS NULL AND off.id IS NULL
                 ORDER BY o.created_at ASC
             """)
             result = await db.execute(query)

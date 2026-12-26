@@ -7,8 +7,14 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from app.core.database import get_db
-from app.core.exceptions import IdempotencyConflictError, InvalidStateTransitionError, NotFoundError
+from app.core.exceptions import (
+    IdempotencyConflictError,
+    InvalidStateTransitionError,
+    NotFoundError,
+    PaymentRequiredError,
+)
 from app.models.order import Order, OrderStatus
+from app.models.payment import Payment, PaymentStatus
 from app.models.idempotency_key import IdempotencyKey
 from app.schemas.order import OrderCreate, OrderResponse, OrderStatusUpdate
 from app.api.dependencies import get_current_user, require_role
@@ -157,17 +163,47 @@ async def update_order_status(
     if not order:
         raise NotFoundError("Order", order_id)
 
-    if current_user.role.value == "customer" and order.customer_id != current_user.id:
+    role = current_user.role.value
+    if role == "customer" and order.customer_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized")
 
-    if current_user.role.value == "restaurant" and order.restaurant_id != current_user.id:
+    if role == "restaurant" and order.restaurant_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized")
 
-    if current_user.role.value == "rider" and order.rider_id != current_user.id:
+    if role == "rider" and order.rider_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized")
+
+    # Enforce per-transition role permissions (admins may perform any legal transition)
+    if role != "admin":
+        allowed_roles_by_target = {
+            OrderStatus.ACCEPTED: {"restaurant"},
+            OrderStatus.READY: {"restaurant"},
+            OrderStatus.PICKED_UP: {"rider"},
+            OrderStatus.DELIVERED: {"rider"},
+            OrderStatus.CANCELLED: {"customer", "restaurant"},
+        }
+        allowed_roles = allowed_roles_by_target.get(request.status, set())
+        if role not in allowed_roles:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Role '{role}' is not authorized to transition order to {request.status.value}",
+            )
 
     if not order.can_transition_to(request.status):
         raise InvalidStateTransitionError(order.status.value, request.status.value)
+
+    # Require a succeeded payment before accepting a PLACED order
+    if order.status == OrderStatus.PLACED and request.status == OrderStatus.ACCEPTED:
+        paid = (
+            await db.execute(
+                select(Payment.id).where(
+                    Payment.order_id == order.id,
+                    Payment.status == PaymentStatus.SUCCEEDED.value,
+                )
+            )
+        ).scalar_one_or_none()
+        if not paid:
+            raise PaymentRequiredError(order.id)
 
     previous_status = order.status
     order.status = request.status
@@ -186,9 +222,9 @@ async def update_order_status(
     elif request.status == OrderStatus.CANCELLED:
         order.cancelled_at = now
 
-    # Release rider capacity once an active PICKED_UP order finishes (DELIVERED or CANCELLED)
+    # Release reserved rider capacity once an assigned order finishes (DELIVERED or CANCELLED)
     if (
-        previous_status == OrderStatus.PICKED_UP
+        previous_status in (OrderStatus.READY, OrderStatus.PICKED_UP)
         and request.status in (OrderStatus.DELIVERED, OrderStatus.CANCELLED)
         and order.rider_id
     ):

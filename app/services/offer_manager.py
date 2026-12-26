@@ -129,9 +129,9 @@ class OfferManager:
         order = (
             await self.db.execute(select(Order).where(Order.id == order_id).with_for_update())
         ).scalar_one_or_none()
-        if not order or order.status != OrderStatus.READY:
+        if not order or order.status != OrderStatus.READY or order.rider_id is not None:
             await self.db.rollback()
-            raise ConflictError("Order not ready for pickup")
+            raise ConflictError("Order not ready or already assigned")
 
         # Step 3: lock Rider row and capture attributes before any rollback
         rider = (
@@ -153,9 +153,9 @@ class OfferManager:
             await self.db.rollback()
             raise ConflictError("Rider not available")
 
-        order.status = OrderStatus.PICKED_UP
+        # Offer acceptance assigns the rider and reserves capacity, but does NOT
+        # imply physical pickup; the rider transitions READY -> PICKED_UP separately.
         order.rider_id = rider.id
-        order.picked_up_at = now
 
         RiderStateMachine.assign_order(rider)
 

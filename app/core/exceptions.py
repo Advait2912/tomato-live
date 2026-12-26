@@ -19,6 +19,7 @@ class ErrorCode(str, Enum):
     RIDER_OFFLINE = "RIDER_OFFLINE"
     OFFER_EXPIRED = "OFFER_EXPIRED"
     OFFER_ALREADY_ACCEPTED = "OFFER_ALREADY_ACCEPTED"
+    PAYMENT_REQUIRED = "PAYMENT_REQUIRED"
     WEBHOOK_SIGNATURE_INVALID = "WEBHOOK_SIGNATURE_INVALID"
     WEBHOOK_STALE_EVENT = "WEBHOOK_STALE_EVENT"
     INTERNAL_ERROR = "INTERNAL_ERROR"
@@ -129,6 +130,16 @@ class OfferAlreadyAcceptedError(AppException):
             ErrorCode.OFFER_ALREADY_ACCEPTED,
             "Offer already accepted",
             {"offer_id": offer_id},
+        )
+
+
+class PaymentRequiredError(AppException):
+    def __init__(self, order_id: str):
+        super().__init__(
+            status.HTTP_402_PAYMENT_REQUIRED,
+            ErrorCode.PAYMENT_REQUIRED,
+            "Payment must succeed before order can be accepted",
+            {"order_id": order_id},
         )
 
 
