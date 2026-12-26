@@ -10,6 +10,7 @@ from app.core.logging import configure_logging, get_logger
 from app.models.order import Order, OrderStatus
 from app.models.offer import Offer, OfferStatus
 from app.services.dispatch_service import DispatchService
+from app.services.location_service import LocationService
 
 settings = get_settings()
 logger = get_logger(__name__)
@@ -30,6 +31,7 @@ class DispatchWorker:
             asyncio.create_task(self._dispatch_loop()),
             asyncio.create_task(self._expiry_loop()),
             asyncio.create_task(self._redispatch_loop()),
+            asyncio.create_task(self._offline_loop()),
         ]
 
         await asyncio.gather(*self.tasks, return_exceptions=True)
@@ -99,6 +101,18 @@ class DispatchWorker:
             except Exception as e:
                 logger.error("Error in redispatch loop", error=str(e))
             await asyncio.sleep(10)
+
+    async def _offline_loop(self):
+        """Mark riders silent past RIDER_OFFLINE_THRESHOLD_SECONDS (60s) offline."""
+        while self.running:
+            try:
+                async with async_session_maker() as db:
+                    marked = await LocationService(db).mark_offline_riders()
+                    if marked > 0:
+                        logger.info("Marked silent riders offline", count=marked)
+            except Exception as e:
+                logger.error("Error in offline detection loop", error=str(e))
+            await asyncio.sleep(15)
 
 
 async def main():

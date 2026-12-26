@@ -68,10 +68,26 @@ class DispatchEngine:
         distance_rank = {rid: idx for idx, rid in enumerate(rider_ids)}
         now = datetime.now(timezone.utc)
 
+        # Exclude riders who already timed out or rejected this exact order so
+        # redispatch moves to the next nearest eligible rider.
+        prior_failed_riders = set(
+            (
+                await self.db.execute(
+                    select(Offer.rider_id).where(
+                        Offer.order_id == order.id,
+                        Offer.status.in_([OfferStatus.EXPIRED.value, OfferStatus.REJECTED.value]),
+                    )
+                )
+            ).scalars().all()
+        )
+        candidate_ids = [rid for rid in rider_ids if rid not in prior_failed_riders]
+        if not candidate_ids:
+            return []
+
         pending_counts_result = await self.db.execute(
             select(Offer.rider_id, func.count(Offer.id))
             .where(
-                Offer.rider_id.in_(rider_ids),
+                Offer.rider_id.in_(candidate_ids),
                 Offer.status == OfferStatus.PENDING.value,
                 Offer.expires_at > now,
             )
@@ -84,7 +100,7 @@ class DispatchEngine:
             for r in (
                 await self.db.execute(
                     select(Rider)
-                    .where(Rider.id.in_(rider_ids))
+                    .where(Rider.id.in_(candidate_ids))
                     .where(Rider.status == RiderStatus.ONLINE.value)
                     .where(Rider.current_load < Rider.capacity)
                 )

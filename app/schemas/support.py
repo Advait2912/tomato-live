@@ -15,3 +15,5 @@ class SupportAskResponse(BaseModel):
     answer: str
     sources: list[str] = []
     confidence: float = Field(..., ge=0, le=1)
+    delay_reason: Optional[str] = None
+    tools_used: list[str] = []

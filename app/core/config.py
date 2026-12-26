@@ -48,6 +48,10 @@ class Settings(BaseSettings):
     EVAL_ENABLED: bool = False
     CORS_ORIGINS: list[str] = ["*"]
 
+    RATE_LIMIT_ENABLED: bool = True
+    RATE_LIMIT_PER_MINUTE: int = 1200
+    AUTH_RATE_LIMIT_PER_MINUTE: int = 120
+
     LOG_LEVEL: str = "INFO"
     LOG_FORMAT: str = "json"
 

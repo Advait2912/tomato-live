@@ -55,8 +55,7 @@ async def create_actors_via_api(
             "riders": num_riders,
             "restaurants": num_restaurants,
             "customers": num_customers,
-            "lat": BASE_LAT,
-            "lng": BASE_LNG,
+            "near": {"lat": BASE_LAT, "lng": BASE_LNG},
             "rider_capacity": rider_capacity,
         },
     )

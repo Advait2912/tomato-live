@@ -11,6 +11,7 @@ from app.core.exceptions import (
     http_exception_handler,
 )
 from app.core.logging import configure_logging, get_logger
+from app.core.rate_limit import RateLimitMiddleware
 from app.api import orders, riders, payments, support, evaluation, auth, tracking
 
 settings = get_settings()
@@ -46,6 +47,7 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    app.add_middleware(RateLimitMiddleware)
 
     app.add_exception_handler(AppException, app_exception_handler)
     app.add_exception_handler(HTTPException, http_exception_handler)
