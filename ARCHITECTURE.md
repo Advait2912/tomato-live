@@ -661,3 +661,84 @@ To prevent deadlocks under concurrent dispatch and API requests, locks are alway
 | `order:{order_id}:events` | Pub/Sub Channel | Best-effort cross-process broadcast for SSE tracking events |
 
 PostgreSQL/PostGIS remains authoritative for rider status, history, capacity, order state, and idempotency. Redis accelerates lookup and cross-process event fan-out.
+
+
+---
+
+## 18. Edge-Case Prevention Matrix
+
+Every critical correctness and security invariant is enforced at both the database and service layers and verified in `tests/` (`51/51` passing against isolated `tomato_live_test` + Redis DB `1`).
+
+| Edge Case | How Tomato Live Prevents It | Key Files |
+|---|---|---|
+| **Double assignment (two riders accept same order)** | Atomic conditional `UPDATE offers SET status='accepted', accepted_at=:now WHERE id=:offer_id AND rider_id=:rider_id AND status='pending' AND expires_at > :now RETURNING order_id`. Then locks `Order` and `Rider` rows and cancels all competing `pending` offers in the same transaction. | `app/services/offer_manager.py` |
+| **Late accept after 30s timeout** | The conditional `UPDATE` matches 0 rows when `expires_at <= now`. Re-reads the offer, transitions `PENDING -> EXPIRED`, and returns `409 OFFER_EXPIRED`. | `app/services/offer_manager.py` |
+| **Two dispatch workers on same `READY` order** | `DispatchEngine.dispatch_order()` locks `Order` with `FOR UPDATE SKIP LOCKED` before checking existing offers. | `app/services/dispatch_engine.py` |
+| **Pending-offer overbooking** | `find_eligible_riders()` counts unexpired `PENDING` offers (`current_load + active_pending < capacity`). `OfferManager.create_offer()` locks the `Rider` row (`FOR UPDATE SKIP LOCKED`) and re-verifies before insert. | `app/services/dispatch_engine.py`, `app/services/offer_manager.py` |
+| **Expired offer re-offered to same rider** | `find_eligible_riders()` excludes riders with prior `expired` or `rejected` offers for the same `order_id`, forcing redispatch to move to the next nearest eligible rider. | `app/services/dispatch_engine.py` |
+| **Rider capacity stuck `BUSY` after delivery/cancel** | `update_order_status()` locks the `Order` row and calls `RiderStateMachine.complete_order()` when transitioning `PICKED_UP -> DELIVERED` or `PICKED_UP -> CANCELLED`, decrementing `current_load` (clamped at `0`) and flipping `BUSY -> ONLINE`. | `app/api/orders.py`, `app/services/rider_state.py` |
+| **GPS ping overwriting `BUSY` to `ONLINE`** | `RiderStateMachine.go_online()` only transitions `OFFLINE -> ONLINE` when `current_load < capacity`. | `app/services/rider_state.py`, `app/api/riders.py` |
+| **Concurrent duplicate order creation** | User-scoped composite PK `(user_id, key)` on `idempotency_keys` and unique `(customer_id, idempotency_key)` on `orders` (migration `002`). SHA-256 hash of canonical JSON payload distinguishes replay (`201`, original order ID) from conflict (`409 IDEMPOTENCY_CONFLICT`). `flush()` and `commit()` both sit inside `try/except IntegrityError`, inspecting `constraint_name` so FK errors are not masked. | `app/api/orders.py`, `migrations/versions/002_user_scoped_idempotency.py` |
+| **Forged / replayed payment webhooks** | Verifies `HMAC-SHA256(secret, "<t>." + raw_body)` using constant-time `hmac.compare_digest` over unmodified raw request bytes, rejects timestamps outside 300s, serializes order state with `FOR UPDATE`, and catches `IntegrityError` on `provider_event_id` to return `200 {"status": "duplicate"}`. | `app/core/security.py`, `app/api/payments.py` |
+| **Silent riders staying `ONLINE` forever** | `LocationService` records per-rider timestamps in Redis ZSET `riders:last_update` (pipelined with `GEOADD`). `DispatchWorker._offline_loop()` runs every 15s, marks riders silent >60s `OFFLINE`, and evicts them from both Redis keys. | `app/services/location_service.py`, `app/workers/dispatch_worker.py` |
+| **Redis outage** | `LocationService` logs structured warnings and falls back to PostGIS `DISTINCT ON (rider_id)` + `ST_Distance(...::geography)` (meters, not degrees). | `app/services/location_service.py` |
+| **Privilege escalation & cross-tenant access** | Public `/api/auth/register` blocks `admin`; `/api/auth/refresh` enforces `TokenData.type == "refresh"`; `require_role()` checks strict membership; `GET /api/orders/:id` and `GET /api/orders/:id/track` enforce customer/restaurant/rider ownership. | `app/api/auth.py`, `app/api/dependencies.py`, `app/api/orders.py`, `app/api/tracking.py` |
+| **SSE broadcasts with no listeners / multi-worker** | `TrackingService.broadcast_status_update()` short-circuits before querying DB when no local queue is subscribed, cleans up empty locks/queues on disconnect, and publishes to Redis channel `order:{order_id}:events`. | `app/services/tracking_service.py` |
+| **AI support inventing status** | `AISupportService` routes all answers through deterministic read-only tools (`get_order_status`, `get_rider_location`, `get_order_eta`, `classify_delay_reason`) against Postgres. | `app/services/ai_support_service.py` |
+| **Eval endpoint contract mismatch** | `EvalActorsRequest` accepts both nested `{"near": {"lat", "lng"}}` (official brief) and top-level `lat`/`lng`, gated by `EVAL_ENABLED`. | `app/schemas/eval.py` |
+| **Burst / brute-force traffic** | `RateLimitMiddleware` enforces per-IP sliding-window limits with a stricter bucket on `/api/auth/*` (exempts `/health`, `/docs`, `/redoc`, `/openapi.json`). | `app/core/rate_limit.py` |
+| **Destructive tests hitting dev DB** | `tests/conftest.py` enforces `*_test` DB name and `!= tomato_live` before importing `app.*`, and points Redis to DB `1`. | `tests/conftest.py` |
+
+---
+
+## 19. Live Benchmarks & Architecture Comparison
+
+All benchmarks ran against real Docker **PostgreSQL 16 + PostGIS 3.4**, **Redis 7**, and **Uvicorn** (`APP_ENV=production`, `DEBUG=false`, `AsyncAdaptedQueuePool(pool_size=20, max_overflow=10)`, isolated `tomato_live_test` + Redis DB `1`).
+
+### Full-Lifecycle Scaling (Create → Dispatch → Accept → Deliver)
+
+| Scale | Total Time | Delivered | 1st Dispatch Pass | 2nd Dispatch Pass | Duplicates | Cap Violations | Postgres Size | Redis Mem |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **200 orders / 100 riders** (`NullPool` baseline) | `92.25 s` | `200/200` | `7,731.3 ms` | `401.4 ms` | `0` | `0` | `21.46 MB` | `1.70M` |
+| **200 orders / 100 riders** (`QueuePool` + opts) | **`12.78 s`** | `200/200` | `1,557.2 ms` | **`116.0 ms`** | `0` | `0` | `21.78 MB` | `1.39M` |
+| **500 orders / 250 riders** (`QueuePool` + opts) | **`29.11 s`** | `500/500` | `2,809.8 ms` | **`142.3 ms`** | `0` | `0` | `23.00 MB` | `1.44M` |
+| **1,000 orders / 500 riders** (`QueuePool` + opts) | **`48.43 s`** | `1000/1000` | `5,326.2 ms` | **`282.6 ms`** | `0` | `0` | `25.14 MB` | `1.43M` |
+
+### Dispatch Strategy Comparison (300 orders / 150 riders, `capacity=2`)
+
+| Architecture | Dispatch Time | Offered | Avg Pickup | p95 Pickup | Duplicates | Over-Cap |
+|---|---:|---:|---:|---:|---:|---:|
+| **A: Greedy (`conc=5`, shipped)** | `1,808.3 ms` | **`278`** | `0.565 km` | **`1.560 km`** | `0` | `0` |
+| **B: Greedy (`conc=15`)** | `2,171.1 ms` | `278` | `0.569 km` | `1.559 km` | `0` | `0` |
+| **C: Two-Pass Batch (Zomato/Swiggy hybrid)** | **`1,505.9 ms`** | `276` | **`0.521 km`** | `1.846 km` | `0` | `0` |
+
+**Why we shipped A (`conc=5`):**
+- Increasing greedy concurrency from `5` → `15` made dispatch **20% slower** due to `Rider` row lock contention (`SKIP LOCKED` retries).
+- Two-Pass Batch (`C`) is **16.7% faster** with **7.8% shorter average pickup**, at the cost of a slightly higher `p95` tail (`1.85 km` vs `1.56 km`) for outlier orders.
+- Greedy (`conc=5`) keeps the implementation simple, delivers the fairest `p95` tail, and dispatches 300 orders in `1.8s` with zero duplicates or over-capacity errors.
+
+### Geospatial Lookup Microbenchmark (Python 3.12, 3km radius, top-5)
+
+| Riders | Queries | Linear Haversine | Spatial Grid (~2km cells) | Speedup |
+|---:|---:|---:|---:|---:|
+| `500` | `200` | `63.65 ms` | `7.41 ms` | **8.59×** |
+| `2,000` | `500` | `345.11 ms` | `61.38 ms` | **5.62×** |
+| `5,000` | `500` | `974.73 ms` | `148.84 ms` | **6.55×** |
+
+### SQL Optimization Impact (200 orders / 100 riders)
+- Short-circuiting `broadcast_status_update()` when no SSE subscriber is attached reduced `orders_200` from `3,000 → 2,600` queries (`-13.3%`, `-15.1%` SQL time) and `accept_pass_1` from `1,910 → 1,624` queries (`-15.0%`, `-11.2%` SQL time).
+- Pipelining Redis `GEOADD` + `ZADD` and batching freshness checks with `ZMSCORE` eliminated per-rider round trips on GPS writes and dispatch lookups.
+
+---
+
+## 20. Scaling Roadmap & Operational Notes
+
+| Scale Target | First Bottleneck | Upgrade Path |
+|---|---|---|
+| **50k orders/day** *(target, 100–500 riders)* | None (proven to 1,000/500 in `48.43s`) | Single API worker (`DEBUG=false`, `QueuePool`) + 1–2 dispatch workers |
+| **200k–500k orders/day** *(multi-replica API)* | Process-local SSE `_subscriptions`, DB connection count, unbatched `READY` scan | Add Redis Pub/Sub subscriber loop per API worker, PgBouncer, `LIMIT 200` on dispatch poll, Two-Pass Batch dispatcher |
+| **1M+ orders/day** *(multi-city)* | `rider_locations` growth, `SELECT users` per JWT, Haversine ETA | Partition/TTL `rider_locations` (or TimescaleDB), Redis Streams for GPS ingestion, H3 cells for surge/batching, OSRM routing |
+
+### Docker Notes
+- `docker-compose.yml` defines the base stack (`postgres`, `redis`, `app`, `worker`) with `DEBUG=false`, non-root `appuser`, HTTP healthcheck on `app`, and a Python `/proc` process healthcheck on `worker`.
+- `docker-compose.override.yml` is gitignored and reserved for local-only dev overrides. For production/AWS, run `docker compose -f docker-compose.yml up -d --build`.

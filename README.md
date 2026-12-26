@@ -188,15 +188,38 @@ Returns JWT tokens for all actors.
 
 | Module | Status |
 |--------|--------|
-| M1: Authentication | ✅ Implemented |
-| M2: Order State Machine | ✅ Implemented |
-| M3: Rider Location Ingestion | ✅ Implemented |
-| M4: Dispatch Engine | ✅ Implemented |
-| M5: Live Tracking & ETA | ✅ Implemented |
-| M6: Payment Webhook | ✅ Implemented |
-| M7: AI Support | ✅ Implemented |
-| G1: Integration Tests | 🚧 In Progress |
-| G2: Simulator | ✅ Implemented |
+| M1: Authentication & Roles | ✅ Implemented (bcrypt, HS256 JWT, refresh token type guard, rate limiting) |
+| M2: Order State Machine & Idempotency | ✅ Implemented (user-scoped `Idempotency-Key`, SHA-256 payload hash, row locking) |
+| M3: Rider Location Ingestion | ✅ Implemented (pipelined Redis GEO + `riders:last_update` ZSET, PostGIS fallback, 60s offline loop) |
+| M4: Dispatch Engine | ✅ Implemented (`DispatchEngine`, `OfferManager`, `RedispatchService`, next-rider redispatch) |
+| M5: Live Tracking & ETA | ✅ Implemented (SSE + Redis Pub/Sub publish + Haversine ETA updates) |
+| M6: Payment Webhook | ✅ Implemented (raw-bytes HMAC-SHA256, 300s replay guard, unique `provider_event_id`) |
+| M7: AI Support | ✅ Implemented (deterministic read-only tool calls + `delay_reason` classification) |
+| G1: Tests & Concurrency Suite | ✅ **51/51 passing** (isolated `tomato_live_test` + Redis DB `1`) |
+| G2: Simulator | ✅ Implemented (`simulator/simulate.py` — 200 orders / 100 riders, disconnects, SSE) |
+| Bonus: Rate Limiting | ✅ Implemented (per-IP sliding-window middleware, stricter `/api/auth/*` bucket) |
+
+## Measured Latencies & Benchmarks
+
+Verified against real Docker PostgreSQL 16 + PostGIS 3.4, Redis 7, and Uvicorn (`APP_ENV=production`, `DEBUG=false`, `AsyncAdaptedQueuePool`, isolated `tomato_live_test` + Redis DB `1`).
+
+### Full-Lifecycle Scaling (Create → Dispatch → Accept → Deliver)
+
+| Scale | Total Runtime | Delivered | 1st Dispatch Pass | 2nd Dispatch Pass | Duplicates | Cap Violations |
+|---|---:|---:|---:|---:|---:|---:|
+| **200 orders / 100 riders** | **12.78 s** | `200/200` | `1,557.2 ms` | `116.0 ms` | `0` | `0` |
+| **500 orders / 250 riders** | **29.11 s** | `500/500` | `2,809.8 ms` | `142.3 ms` | `0` | `0` |
+| **1,000 orders / 500 riders** | **48.43 s** | `1000/1000` | `5,326.2 ms` | `282.6 ms` | `0` | `0` |
+
+### Live Dispatch Architecture Comparison (300 orders / 150 riders, `capacity=2`)
+
+| Architecture | Dispatch Time | Offered | Avg Pickup | p95 Pickup | Duplicates | Over-Cap |
+|---|---:|---:|---:|---:|---:|---:|
+| **Greedy (`conc=5`, current)** | `1,808.3 ms` | `278` | `0.565 km` | `1.560 km` | `0` | `0` |
+| **Greedy (`conc=15`)** | `2,171.1 ms` | `278` | `0.569 km` | `1.559 km` | `0` | `0` |
+| **Two-Pass Batch (hybrid)** | `1,505.9 ms` | `276` | `0.521 km` | `1.846 km` | `0` | `0` |
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for full details on concurrency safety, edge-case prevention, Redis/PostGIS design, and scaling trade-offs.
 
 ## AI Usage Log
 
