@@ -30,6 +30,9 @@ Thumbs.db
 # Logs
 *.log
 logs/
+/LOG.md
+/EXECUTION_LOG.md
+/AUDIT_PLAN.md
 
 # Docker
 docker-compose.override.yml
