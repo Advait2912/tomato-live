@@ -14,6 +14,8 @@ from app.models.order import Order, OrderStatus
 from app.models.payment import Payment, PaymentStatus
 from app.schemas.payment import PaymentWebhookRequest
 
+from app.services.tracking_service import TrackingService
+
 router = APIRouter()
 settings = get_settings()
 
@@ -76,7 +78,8 @@ async def payment_webhook(
             return {"status": "duplicate"}
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Payment processing failed")
 
-    if order.status == OrderStatus.PLACED:
+    changed = order.status == OrderStatus.PLACED
+    if changed:
         order.status = OrderStatus.ACCEPTED
         order.accepted_at = datetime.now(timezone.utc)
 
@@ -89,4 +92,6 @@ async def payment_webhook(
             return {"status": "duplicate"}
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Payment processing failed")
 
+    if changed:
+        await TrackingService(db).broadcast_status_update(order.id, OrderStatus.ACCEPTED)
     return {"status": "processed"}

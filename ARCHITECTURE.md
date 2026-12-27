@@ -664,7 +664,7 @@ PostgreSQL/PostGIS remains authoritative for rider status, history, capacity, or
 
 ## 18. Edge-Case Prevention Matrix
 
-Every critical correctness and security invariant is enforced at both the database and service layers and verified in `tests/` (`55/55` passing against isolated `tomato_live_test` + Redis DB `1`).
+Every critical correctness and security invariant is enforced at both the database and service layers and verified in `tests/` (`65/65` passing against isolated `tomato_live_test` + Redis DB `1`).
 
 | Edge Case | How Tomato Live Prevents It | Key Files |
 |---|---|---|
@@ -745,7 +745,7 @@ All benchmarks ran against real Docker **PostgreSQL 16 + PostGIS 3.4**, **Redis 
 
 ## 21. Pre-Submission Audit Fixes & Live AWS Deployment
 
-### Pre-Submission Fixes Verified (`55/55` pytest passing on `tomato_live_test`)
+### Pre-Submission Fixes Verified (`65/65` pytest passing on `tomato_live_test`)
 1. **Payment Gating & Per-Transition RBAC (`app/api/orders.py`, `app/core/exceptions.py`):**
    - `PLACED → ACCEPTED` via `POST /api/orders/:id/status` requires a `Payment(status=SUCCEEDED)` record; unpaid attempts return `402 PAYMENT_REQUIRED`.
    - Enforces per-transition role permissions: `ACCEPTED`/`READY` → restaurant, `PICKED_UP`/`DELIVERED` → assigned rider, `CANCELLED` → customer or restaurant (`admin` allowed any legal transition).
@@ -799,3 +799,17 @@ All benchmarks ran against real Docker **PostgreSQL 16 + PostGIS 3.4**, **Redis 
 2. **Extra concurrency checks in the live script:** `aws_stress.py` also executes 10× concurrent duplicate order creation and 10× concurrent duplicate signed webhook tests before running the 300-order / 100-rider lifecycle.
 3. **Shared `t3.small` compute (2 vCPU / 2 GB RAM):** PostgreSQL/PostGIS, Redis, FastAPI, Dispatch Worker, and Caddy all share 2 burstable vCPUs on `t3.small` instead of a multi-core local dev machine.
 4. **Memory footprint remained healthy:** Post-test EC2 usage was `864 MiB` used / `1.0 GiB` available (`postgres` `194 MiB`, `app` `94 MiB`, `worker` `75 MiB`, `caddy` `23 MiB`, `redis` `5.8 MiB`, swap `4.3 MiB / 2.0 GiB`).
+
+## 22. Route batching and surge scheduling
+
+The worker compares the pending READY queue with free online slots each cycle. Free slots per fresh rider equal capacity less current load and unexpired pending offers, floored at zero. When demand exceeds supply the worker sorts by ready_at with a stable ID tie-break and runs bounded groups. When only one worker group or fewer slots remain at the start of a surge cycle, the worker issues offers sequentially to avoid skipping a locked rider. After filling the estimated positive supply it defers remaining work to the next cycle. Outside surge it keeps creation order. This citywide estimate affects priority only. It cannot reserve capacity. The nearest-rider query and transactional checks remain authoritative.
+
+After assignment, the route service reads the rider's active orders. Exactly two at the same pickup with destinations within 1 km qualify. Both sequences share the same leg between the destinations, so visiting the one nearer the pickup first minimizes total straight-line distance. Order ID breaks ties. While any pickup is pending, both ETAs include the return to pickup. After pickup, the second ETA includes the first destination. A later ping or route read sees remaining active orders after a cancellation or delivery. The service uses a 25 km/h estimate and a 60-second floor. It does not model road restrictions or traffic.
+
+The rider endpoint checks the token owner. Customer streams expose only their own order. A committed payment publishes ACCEPTED on the first transition, including to Redis when no local listener exists. Pub/Sub is best effort. Reconnecting clients receive current state from the database. No route table or migration is required.
+
+### Walkthrough notes
+
+- **Dispatch races.** Explain the order and rider row locks, active pending reservations and recheck at acceptance. Show the concurrency tests.
+- **Late acceptance.** The acceptance query checks the deadline itself. A delayed cleanup worker does not extend an offer. Expiry and redispatch skip the previous rider.
+- **Location throughput.** Explain the Redis GEO index, freshness sorted set, PostGIS fallback and 60-second cutoff. GPS writes for assigned riders also incur tracking and ETA work.

@@ -50,6 +50,7 @@ services:
       - ./migrations:/app/migrations
       - ./tests:/app/tests
       - ./scripts:/app/scripts
+      - ./simulator:/app/simulator:ro
     depends_on:
       postgres:
         condition: service_healthy

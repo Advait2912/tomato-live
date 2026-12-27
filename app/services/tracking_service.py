@@ -69,7 +69,17 @@ async def _pubsub_listener_loop() -> None:
                 continue
             data.pop("_origin", None)
             oid = data.get("order_id")
-            if oid:
+            if oid and oid in _subscriptions:
+                # Only the API process serving an interested client needs this ETA.
+                if (data.get("event_type") == "status_update"
+                        and data.get("status") in ("READY", "PICKED_UP")
+                        and data.get("eta_seconds") is None):
+                    from app.core.database import async_session_maker
+                    try:
+                        async with async_session_maker() as db:
+                            data["eta_seconds"] = await ETAService(db).calculate_eta_by_id(oid)
+                    except Exception as exc:
+                        logger.warning("Remote ETA unavailable", order_id=oid, error=str(exc))
                 await _fanout_local(oid, data)
     except asyncio.CancelledError:
         pass
@@ -172,6 +182,8 @@ class TrackingService:
         tracking.last_location_update = rider_location.timestamp
         tracking.updated_at = datetime.now(timezone.utc)
 
+        # Sessions disable autoflush. ETA must use this ping, not the previous one.
+        await self.db.flush()
         eta = await self.eta_service.calculate_eta_by_id(order_id)
         tracking.eta_seconds = eta
 
@@ -191,11 +203,10 @@ class TrackingService:
         await self._broadcast(order_id, event)
 
     async def broadcast_status_update(self, order_id: str, status: OrderStatus) -> None:
-        # Skip ETA/order DB queries when no SSE subscriber is listening for this order
-        if order_id not in _subscriptions:
-            return
-
-        eta = await self.eta_service.calculate_eta_by_id(order_id)
+        # Remote subscribers may exist even when this process has no listeners.
+        eta = None
+        if order_id in _subscriptions and status in (OrderStatus.READY, OrderStatus.PICKED_UP):
+            eta = await self.eta_service.calculate_eta_by_id(order_id)
 
         event = {
             "event_type": "status_update",
@@ -208,20 +219,7 @@ class TrackingService:
         await self._broadcast(order_id, event)
 
     async def _broadcast(self, order_id: str, event: dict) -> None:
-        async with self._get_lock(order_id):
-            if order_id in _subscriptions:
-                dead_queues = set()
-                for queue in _subscriptions[order_id]:
-                    try:
-                        queue.put_nowait(event)
-                    except asyncio.QueueFull:
-                        dead_queues.add(queue)
-
-                for dead_queue in dead_queues:
-                    _subscriptions[order_id].discard(dead_queue)
-                if not _subscriptions[order_id]:
-                    del _subscriptions[order_id]
-                    _locks.pop(order_id, None)
+        await _fanout_local(order_id, event)
 
         # Best-effort cross-process publish via Redis Pub/Sub
         await self._publish_redis_event(order_id, event)

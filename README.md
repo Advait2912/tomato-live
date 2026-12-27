@@ -106,8 +106,10 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for concurrency invariants, lock ordering
 | M5: Live Tracking & ETA | Implemented (SSE + Redis `PSUBSCRIBE order:*:events` cross-process bridge + Haversine ETA updates) |
 | M6: Payment Webhook | Implemented (raw-bytes HMAC-SHA256, 300s replay guard, unique `provider_event_id`) |
 | M7: AI Support | Implemented (optional `openai.AsyncOpenAI` tool calling when `AI_PROVIDER=openai` & `AI_API_KEY` are set; deterministic read-only DB tool fallback otherwise) |
-| G1: Tests & Concurrency Suite | **55/55 passing** (isolated `tomato_live_test` + Redis DB `1`) |
+| G1: Tests & Concurrency Suite | **65/65 passing** (isolated `tomato_live_test` + Redis DB `1`) |
 | G2: Simulator | Implemented (`simulator/simulate.py` — signed webhooks, `READY → PICKED_UP → DELIVERED`, disconnects, SSE) |
+| Bonus: Route batching | Same pickup, two nearby destinations, shorter delivery sequence and route-aware ETA |
+| Bonus: Surge dispatch | Prioritize longest READY wait when demand exceeds free slots |
 | Bonus: Rate Limiting | Implemented (JWT `sub` + endpoint class sliding-window buckets with aggregate per-IP guard) |
 
 ---
@@ -125,6 +127,33 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for concurrency invariants, lock ordering
 - **Testing:** `pytest`, `pytest-asyncio`
 
 ---
+
+## December 27 verification
+
+The updated AWS deployment completed scripts/aws_stress.py over HTTPS in **27.57 seconds** with both flags enabled. All 300 orders were delivered with 100 riders. Both 10-way idempotency checks passed. There were zero duplicate assignments, HTTP 429s or 5xx responses. The earlier AWS figures above are historical comparisons.
+
+Local Docker delivered 300/300 in 33.49 seconds on the final verification run with no recorded duplicates or final capacity violations. Separate single-run profiles with a fixed random seed took 20.31 s (neither feature), 22.32 s (batching), 18.16 s (surge) and 18.45 s (both). These are variable observations, not a speedup claim. The simulation invokes worker cycles directly and normally completes delivery before the next assigned GPS ping. It does not measure the cost of sustained tracking.
+
+A separate live test queued three READY orders before a capacity-two rider pinged. The oldest two were offered first, the rider saw a combined route, customer ETA changed from 192 to 112 seconds and the third order was served after capacity freed up.
+
+## Test access and walkthrough
+
+Open [Swagger](https://3.6.164.72.sslip.io/docs) and run `POST /api/eval/actors` with the example below. Each run creates fresh test identities. Use a returned token in Swagger Authorize or send `Authorization: Bearer <token>`. No shared password is needed. The hook creates customers, restaurants and riders only.
+
+1. Create an order as the customer with a unique `Idempotency-Key`. Start tracking it as that customer.
+2. Send a signed payment event. The stream should show ACCEPTED once even on retry. As the restaurant, mark the order READY.
+3. Post rider GPS every five seconds and poll offers as that rider. Accept within 30 seconds. Ask support about the order before and after acceptance. It remains READY until pickup.
+4. For batching, assign two orders at the same pickup with destinations within 1 km to the same capacity-two rider. Call `GET /api/riders/{rider_id}/route` with that rider's token. Check the delivery sequence and customer ETAs. Mark each PICKED_UP and DELIVERED as the rider.
+5. For surge, queue more unoffered READY orders than fresh rider slots. Inspect worker logs for `Surge dispatch` and check that orders waiting longest since READY get the first chance. Supply returning to demand ends surge scheduling.
+
+Set `ENABLE_ROUTE_BATCHING=true` on the API and `ENABLE_SURGE_DISPATCH=true` on the worker to enable both features. Both default to false in code. The production Compose services read .env. For local tests run:
+
+```sh
+docker compose exec -T -e ENABLE_ROUTE_BATCHING=true -e ENABLE_SURGE_DISPATCH=true app pytest tests -q
+docker compose exec -T -e ENABLE_ROUTE_BATCHING=true -e ENABLE_SURGE_DISPATCH=true app python scripts/verify_300_100.py
+```
+
+Both commands recreate tables in the isolated test database. Run them in sequence.
 
 ## Required API Contract
 
@@ -212,7 +241,7 @@ docker compose -f docker-compose.prod.yml up -d app worker caddy
 
 ## Running Tests & Reproducing Benchmarks
 
-### Automated Test Suite (`55/55` passing)
+### Automated Test Suite (`65/65` passing)
 
 `tests/conftest.py` enforces that pytest only runs against a dedicated `*_test` database (never `tomato_live`) and Redis DB `1`.
 
@@ -267,6 +296,8 @@ BASE_URL=http://127.0.0.1:8000 python scripts/aws_stress.py
 ---
 
 ## AI Usage Disclosure
+
+- Dec 27: Codex helped review the contract, implement payment notifications, support grounding, route sequencing and surge prioritization, write regression tests, and verify Docker and EC2 deployment. Runtime model output cannot directly supply the customer-facing order state.
 
 - AI coding assistants were used during development and review.
 - Runtime AI support (`POST /api/support/ask`) optionally uses `openai.AsyncOpenAI` tool calling strictly over read-only database tools when `AI_PROVIDER=openai` and `AI_API_KEY` are configured; in the default/deployed configuration (`AI_PROVIDER=mock`), it runs deterministically using those same read-only database tools with no external LLM calls.

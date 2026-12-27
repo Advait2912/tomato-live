@@ -4,7 +4,8 @@ from sqlalchemy import select
 
 from app.models.order import Order
 from app.models.tracking import OrderTracking
-from app.models.rider_location import RiderLocation
+from app.core.config import get_settings
+from app.services.route_service import active_orders, plan_pair, remaining_km
 
 
 class ETAService:
@@ -24,25 +25,14 @@ class ETAService:
         )
         tracking = tracking.scalar_one_or_none()
 
-        if not tracking or not tracking.rider_latitude or not tracking.rider_longitude:
+        if not tracking or tracking.rider_latitude is None or tracking.rider_longitude is None:
             return None
 
-        from math import radians, sin, cos, sqrt, atan2
-
-        def haversine(lat1, lon1, lat2, lon2):
-            R = 6371.0
-            lat1, lon1, lat2, lon2 = map(radians, [float(lat1), float(lon1), float(lat2), float(lon2)])
-            dlat = lat2 - lat1
-            dlon = lon2 - lon1
-            a = sin(dlat / 2) ** 2 + cos(lat1) * cos(lat2) * sin(dlon / 2) ** 2
-            c = 2 * atan2(sqrt(a), sqrt(1 - a))
-            return R * c
-
-        distance_km = haversine(
-            float(tracking.rider_latitude),
-            float(tracking.rider_longitude),
-            float(order.dropoff_lat),
-            float(order.dropoff_lng),
+        pair = []
+        if get_settings().ENABLE_ROUTE_BATCHING:
+            pair = plan_pair(await active_orders(self.db, order.rider_id))
+        distance_km = remaining_km(
+            (float(tracking.rider_latitude), float(tracking.rider_longitude)), order, pair
         )
 
         time_hours = distance_km / self.AVG_SPEED_KMH

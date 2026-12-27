@@ -177,6 +177,8 @@ async def main() -> None:
     finally:
         server.should_exit = True
         await task
+        from app.services.location_service import close_redis_clients
+        await close_redis_clients()
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.drop_all)
         await engine.dispose()

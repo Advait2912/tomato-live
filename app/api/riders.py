@@ -95,3 +95,16 @@ async def accept_offer(
     await TrackingService(db).broadcast_status_update(order.id, order.status)
 
     return OrderResponse.model_validate(order)
+
+@router.get("/{rider_id}/route")
+async def get_route(
+    rider_id: str,
+    current_user=Depends(require_role("rider")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Show active delivery stops only to their assigned rider."""
+    from app.services.route_service import active_orders, itinerary
+
+    if current_user.id != rider_id:
+        raise HTTPException(status_code=403, detail="Not authorized")
+    return itinerary(await active_orders(db, rider_id))

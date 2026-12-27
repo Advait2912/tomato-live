@@ -6,7 +6,6 @@ When `AI_PROVIDER=openai` and `AI_API_KEY` are configured, OpenAI tool calling
 orchestrates the exact same read-only tools; otherwise an honest deterministic
 fallback executes them directly.
 """
-import json
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import select
@@ -88,7 +87,7 @@ class AISupportService:
             tools_used.append("classify_delay_reason")
             if eta_seconds is None:
                 return {
-                    "answer": f"{status_info['message']} ETA will be available once a rider with live GPS is assigned.",
+                    "answer": f"{status_info['message']} No current ETA is available.",
                     "sources": ["order_status"],
                     "confidence": 0.85,
                     "delay_reason": delay["code"],
@@ -123,6 +122,8 @@ class AISupportService:
         }
 
     async def tool_get_order_status(self, order: Order) -> Dict[str, str]:
+        if order.status == OrderStatus.READY and order.rider_id:
+            return {"status": order.status.value, "message": "Your order is ready. A rider is assigned and pickup is pending."}
         status_map = {
             OrderStatus.PLACED: "Your order has been placed and is waiting for payment/restaurant acceptance.",
             OrderStatus.ACCEPTED: "The restaurant has accepted your order and is preparing it.",
@@ -158,11 +159,15 @@ class AISupportService:
         """Classify delay reason deterministically for ops analytics."""
         if order.status in (OrderStatus.DELIVERED, OrderStatus.CANCELLED):
             return {"code": "none", "explanation": f"No delay: order is {order.status.value.lower()}."}
-        if order.status in (OrderStatus.PLACED, OrderStatus.ACCEPTED):
+        if order.status == OrderStatus.PLACED:
+            return {"code": "payment_pending", "explanation": "Payment has not yet been confirmed."}
+        if order.status == OrderStatus.ACCEPTED:
             return {
                 "code": "restaurant_prep",
                 "explanation": "The restaurant is still preparing your order.",
             }
+        if order.status == OrderStatus.READY and order.rider_id:
+            return {"code": "awaiting_pickup", "explanation": "A rider is assigned. Pickup is pending. No specific delay has been confirmed."}
         if order.status == OrderStatus.READY:
             return {
                 "code": "no_rider_available",
@@ -171,12 +176,12 @@ class AISupportService:
         if order.status == OrderStatus.PICKED_UP:
             if eta_seconds is not None and eta_seconds > 1800:
                 return {
-                    "code": "traffic_or_distance",
-                    "explanation": "Your order is picked up, but ETA exceeds 30 minutes due to distance or traffic.",
+                    "code": "long_eta",
+                    "explanation": "Your order is picked up, but ETA exceeds 30 minutes and the cause is unknown.",
                 }
             return {
                 "code": "in_transit",
-                "explanation": "Your order is on the way with no significant delay detected.",
+                "explanation": "Your order is on the way and the cause of any delay is unknown.",
             }
         return {"code": "unknown", "explanation": f"Current order status: {order.status.value}."}
 
@@ -207,36 +212,34 @@ class AISupportService:
             if not assistant_msg.tool_calls:
                 return None
 
-            messages.append(assistant_msg.model_dump(exclude_none=True))
-            for tc in assistant_msg.tool_calls:
-                name = tc.function.name
-                tools_used.append(name)
-                if name == "get_order_status":
-                    payload: Any = await self.tool_get_order_status(order)
-                elif name == "get_rider_location":
-                    payload = await self.tool_get_rider_location(order.rider_id) if order.rider_id else None
-                elif name == "get_order_eta":
+            requested = {tc.function.name for tc in assistant_msg.tool_calls}
+            location = None
+            if "get_rider_location" in requested and order.rider_id and order.status == OrderStatus.PICKED_UP:
+                location = await self.tool_get_rider_location(order.rider_id)
+                tools_used.append("get_rider_location")
+            if "get_order_eta" in requested:
+                eta_cache = await self.tool_get_order_eta(order)
+                tools_used.append("get_order_eta")
+            # A model may choose tools, but only verified tool data becomes customer text.
+            status = await self.tool_get_order_status(order)
+            if "get_order_status" not in tools_used:
+                tools_used.append("get_order_status")
+            content = status["message"]
+            if "classify_delay_reason" in requested or any(k in question.lower() for k in ("late", "delay", "slow", "taking long")):
+                if "get_order_eta" not in tools_used:
                     eta_cache = await self.tool_get_order_eta(order)
-                    payload = {"eta_seconds": eta_cache}
-                elif name == "classify_delay_reason":
-                    if eta_cache is None:
-                        eta_cache = await self.tool_get_order_eta(order)
-                    delay = self.tool_classify_delay_reason(order, eta_cache)
-                    delay_code = delay["code"]
-                    payload = delay
-                else:
-                    payload = {"error": f"Unknown tool: {name}"}
-
-                messages.append(
-                    {"role": "tool", "tool_call_id": tc.id, "content": json.dumps(payload, default=str)}
-                )
-
-            final = await client.chat.completions.create(model=settings.AI_MODEL, messages=messages)
-            content = final.choices[0].message.content or ""
-            if not content.strip():
-                return None
+                    tools_used.append("get_order_eta")
+                delay = self.tool_classify_delay_reason(order, eta_cache)
+                delay_code = delay["code"]
+                content = delay["explanation"]
+                if "classify_delay_reason" not in tools_used:
+                    tools_used.append("classify_delay_reason")
+            if location:
+                content += f" Last rider location: {location['latitude']}, {location['longitude']}."
+            if eta_cache is not None:
+                content += f" Estimated delivery in {eta_cache} seconds."
             return {
-                "answer": content.strip(),
+                "answer": content,
                 "sources": ["openai_tools", *tools_used],
                 "confidence": 0.92,
                 "delay_reason": delay_code or self.tool_classify_delay_reason(order, eta_cache)["code"],

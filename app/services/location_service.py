@@ -36,6 +36,12 @@ def _get_redis_client(url: str) -> redis.Redis:
     return client
 
 
+async def close_redis_clients():
+    import asyncio
+    for client in _redis_clients_by_loop.pop(asyncio.get_running_loop(), {}).values():
+        await client.aclose()
+
+
 class LocationService:
     def __init__(self, db: AsyncSession):
         self.db = db

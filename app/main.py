@@ -66,6 +66,11 @@ def create_app() -> FastAPI:
     app.include_router(evaluation.router, prefix="/api/eval", tags=["evaluation"])
     app.include_router(tracking.router, prefix="/api/orders", tags=["tracking"])
 
+    @app.get("/", include_in_schema=False)
+    async def home():
+        from fastapi.responses import RedirectResponse
+        return RedirectResponse("/docs")
+
     @app.get("/health", tags=["health"])
     async def health_check():
         return {"status": "healthy", "service": "tomato-live"}
