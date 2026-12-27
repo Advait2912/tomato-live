@@ -34,7 +34,10 @@ services:
       dockerfile: Dockerfile
     container_name: tomato-live-app
     restart: unless-stopped
-    env_file: .env
+    env_file:
+      - .env
+      - path: .env.groq
+        required: false
     depends_on:
       postgres:
         condition: service_healthy

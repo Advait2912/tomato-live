@@ -16,3 +16,6 @@ class SupportAskResponse(BaseModel):
     confidence: float = Field(..., ge=0, le=1)
     delay_reason: str | None = None
     tools_used: list[str] = []
+    provider: str = "deterministic"
+    fallback_reason: str | None = None
+    notice: str | None = None

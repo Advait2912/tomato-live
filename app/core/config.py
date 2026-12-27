@@ -1,5 +1,6 @@
 from functools import lru_cache
 
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -41,6 +42,8 @@ class Settings(BaseSettings):
     RIDER_LOCATION_UPDATE_INTERVAL_SECONDS: int = 5
 
     AI_PROVIDER: str = "mock"
+    GROQ_API_KEY: SecretStr | None = None
+    GROQ_MODEL: str = "openai/gpt-oss-20b"
     AI_API_KEY: str | None = None
     AI_MODEL: str = "gpt-4o-mini"
 
