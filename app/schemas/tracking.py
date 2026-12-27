@@ -1,7 +1,9 @@
 from datetime import datetime
 from decimal import Decimal
-from typing import Optional, Literal
-from pydantic import BaseModel, Field, ConfigDict
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict
+
 from app.models.order import OrderStatus
 
 
@@ -10,12 +12,12 @@ class TrackingEvent(BaseModel):
 
     event_type: Literal["status_update", "location_update", "eta_update"]
     order_id: str
-    status: Optional[OrderStatus] = None
-    rider_latitude: Optional[Decimal] = None
-    rider_longitude: Optional[Decimal] = None
-    rider_heading: Optional[float] = None
-    rider_speed: Optional[float] = None
-    eta_seconds: Optional[int] = None
+    status: OrderStatus | None = None
+    rider_latitude: Decimal | None = None
+    rider_longitude: Decimal | None = None
+    rider_heading: float | None = None
+    rider_speed: float | None = None
+    eta_seconds: int | None = None
     timestamp: datetime
 
 
@@ -24,10 +26,10 @@ class OrderTrackingResponse(BaseModel):
 
     order_id: str
     status: OrderStatus
-    rider_latitude: Optional[Decimal] = None
-    rider_longitude: Optional[Decimal] = None
-    rider_heading: Optional[float] = None
-    rider_speed: Optional[float] = None
-    eta_seconds: Optional[int] = None
-    last_location_update: Optional[datetime] = None
+    rider_latitude: Decimal | None = None
+    rider_longitude: Decimal | None = None
+    rider_heading: float | None = None
+    rider_speed: float | None = None
+    eta_seconds: int | None = None
+    last_location_update: datetime | None = None
     updated_at: datetime

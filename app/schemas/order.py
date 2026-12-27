@@ -1,7 +1,8 @@
 from datetime import datetime
 from decimal import Decimal
-from typing import Optional
-from pydantic import BaseModel, Field, ConfigDict
+
+from pydantic import BaseModel, ConfigDict, Field
+
 from app.models.order import OrderStatus
 
 
@@ -9,7 +10,7 @@ class OrderCreate(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     restaurant_id: str = Field(..., min_length=1)
-    total: Decimal = Field(..., gt=0, decimal_places=2)
+    total: Decimal = Field(..., gt=0, decimal_places=2, max_digits=10)
     currency: str = Field(default="INR", min_length=3, max_length=3)
     pickup_lat: Decimal = Field(..., ge=-90, le=90, decimal_places=6)
     pickup_lng: Decimal = Field(..., ge=-180, le=180, decimal_places=6)
@@ -17,7 +18,7 @@ class OrderCreate(BaseModel):
     dropoff_lng: Decimal = Field(..., ge=-180, le=180, decimal_places=6)
     pickup_address: str = Field(..., min_length=1, max_length=500)
     dropoff_address: str = Field(..., min_length=1, max_length=500)
-    notes: Optional[str] = Field(default=None, max_length=1000)
+    notes: str | None = Field(default=None, max_length=1000)
 
 
 class OrderStatusUpdate(BaseModel):
@@ -30,7 +31,7 @@ class OrderResponse(BaseModel):
     id: str
     customer_id: str
     restaurant_id: str
-    rider_id: Optional[str] = None
+    rider_id: str | None = None
     status: OrderStatus
     total: Decimal
     currency: str
@@ -40,14 +41,14 @@ class OrderResponse(BaseModel):
     dropoff_lng: Decimal
     pickup_address: str
     dropoff_address: str
-    notes: Optional[str] = None
+    notes: str | None = None
     created_at: datetime
     updated_at: datetime
-    accepted_at: Optional[datetime] = None
-    ready_at: Optional[datetime] = None
-    picked_up_at: Optional[datetime] = None
-    delivered_at: Optional[datetime] = None
-    cancelled_at: Optional[datetime] = None
+    accepted_at: datetime | None = None
+    ready_at: datetime | None = None
+    picked_up_at: datetime | None = None
+    delivered_at: datetime | None = None
+    cancelled_at: datetime | None = None
 
 
 class OrderListResponse(BaseModel):

@@ -8,18 +8,17 @@ Usage:
   TEST_REDIS_URL=redis://localhost:6379/1 \
   python scripts/verify_300_100.py
 """
+
 import asyncio
 import json
 import os
 import time
-
 from urllib.parse import urlparse
 
 from sqlalchemy.engine import make_url
 
 TEST_DATABASE_URL = os.getenv(
-    "TEST_DATABASE_URL",
-    "postgresql+asyncpg://postgres:postgres@postgres:5432/tomato_live_test",
+    "TEST_DATABASE_URL", "postgresql+asyncpg://postgres:postgres@postgres:5432/tomato_live_test"
 )
 TEST_REDIS_URL = os.getenv("TEST_REDIS_URL", "redis://redis:6379/1")
 
@@ -57,6 +56,7 @@ import httpx
 import uvicorn
 from sqlalchemy import func, select
 
+import simulator.simulate as sim
 from app.core.config import get_settings
 from app.core.database import Base, async_session_maker, engine
 from app.core.logging import configure_logging
@@ -66,7 +66,6 @@ from app.models.order import Order, OrderStatus
 from app.models.rider import Rider
 from app.services.location_service import LocationService
 from app.workers.dispatch_worker import DispatchWorker
-import simulator.simulate as sim
 
 get_settings.cache_clear()
 
@@ -92,7 +91,9 @@ async def main() -> None:
         await conn.run_sync(Base.metadata.drop_all)
         await conn.run_sync(Base.metadata.create_all)
 
-    config = uvicorn.Config(fastapi_app, host="127.0.0.1", port=8025, log_level="warning", access_log=False)
+    config = uvicorn.Config(
+        fastapi_app, host="127.0.0.1", port=8025, log_level="warning", access_log=False
+    )
     server = uvicorn.Server(config)
     task = asyncio.create_task(server.serve())
     base_url = "http://127.0.0.1:8025"
@@ -108,11 +109,11 @@ async def main() -> None:
         await wait_healthy(base_url)
         t0 = time.perf_counter()
         async with httpx.AsyncClient(
-            base_url=base_url,
-            timeout=30.0,
-            event_hooks={"response": [_on_response]},
+            base_url=base_url, timeout=30.0, event_hooks={"response": [_on_response]}
         ) as ac:
-            riders, rests, custs = await sim.create_actors_via_api(ac, 100, 10, 50, rider_capacity=2)
+            riders, rests, custs = await sim.create_actors_via_api(
+                ac, 100, 10, 50, rider_capacity=2
+            )
             gps_sent = 0
             s, _ = await sim.send_gps_tick(ac, riders, concurrency=25, disconnect_rate=0.0)
             gps_sent += s
@@ -126,11 +127,14 @@ async def main() -> None:
             total_deliv_failed = 0
             rounds = 0
 
-            for rounds in range(1, 10):
+            for _ in range(9):
+                rounds += 1
                 await worker._process_ready_orders()
                 s, _ = await sim.send_gps_tick(ac, riders, concurrency=25, disconnect_rate=0.0)
                 gps_sent += s
-                acc, rej = await sim.poll_and_accept_offers(ac, riders, concurrency=25, accept_rate=1.0)
+                acc, rej = await sim.poll_and_accept_offers(
+                    ac, riders, concurrency=25, accept_rate=1.0
+                )
                 deliv, dfail = await sim.complete_deliveries(ac, riders, concurrency=25)
                 total_accepted += acc
                 total_rejected += rej
@@ -141,7 +145,9 @@ async def main() -> None:
                     rem = (
                         await db.execute(
                             select(func.count(Order.id)).where(
-                                Order.status.in_([OrderStatus.READY.value, OrderStatus.PICKED_UP.value])
+                                Order.status.in_(
+                                    [OrderStatus.READY.value, OrderStatus.PICKED_UP.value]
+                                )
                             )
                         )
                     ).scalar() or 0
@@ -150,12 +156,28 @@ async def main() -> None:
 
         elapsed_s = round(time.perf_counter() - t0, 2)
         async with async_session_maker() as db:
-            statuses = dict((await db.execute(select(Order.status, func.count(Order.id)).group_by(Order.status))).all())
-            dup_assign = len((await db.execute(
-                select(Offer.order_id).where(Offer.status == OfferStatus.ACCEPTED.value)
-                .group_by(Offer.order_id).having(func.count(Offer.id) > 1)
-            )).all())
-            cap_viol = (await db.execute(select(func.count(Rider.id)).where(Rider.current_load > Rider.capacity))).scalar() or 0
+            statuses = dict(
+                (
+                    await db.execute(
+                        select(Order.status, func.count(Order.id)).group_by(Order.status)
+                    )
+                ).all()
+            )
+            dup_assign = len(
+                (
+                    await db.execute(
+                        select(Offer.order_id)
+                        .where(Offer.status == OfferStatus.ACCEPTED.value)
+                        .group_by(Offer.order_id)
+                        .having(func.count(Offer.id) > 1)
+                    )
+                ).all()
+            )
+            cap_viol = (
+                await db.execute(
+                    select(func.count(Rider.id)).where(Rider.current_load > Rider.capacity)
+                )
+            ).scalar() or 0
 
         result = {
             "elapsed_seconds": elapsed_s,
@@ -178,6 +200,7 @@ async def main() -> None:
         server.should_exit = True
         await task
         from app.services.location_service import close_redis_clients
+
         await close_redis_clients()
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.drop_all)

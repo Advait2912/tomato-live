@@ -1,3 +1,1 @@
-from app.workers.dispatch_worker import DispatchWorker
-
-__all__ = ["DispatchWorker"]
+"""Background jobs launched with python -m."""

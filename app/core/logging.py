@@ -1,7 +1,8 @@
 import logging
 import sys
-from typing import Any
+
 import structlog
+
 from app.core.config import get_settings
 
 settings = get_settings()
@@ -20,7 +21,9 @@ def configure_logging() -> None:
             structlog.processors.StackInfoRenderer(),
             structlog.processors.format_exc_info,
             structlog.processors.UnicodeDecoder(),
-            structlog.processors.JSONRenderer() if settings.LOG_FORMAT == "json" else structlog.dev.ConsoleRenderer(),
+            structlog.processors.JSONRenderer()
+            if settings.LOG_FORMAT == "json"
+            else structlog.dev.ConsoleRenderer(),
         ],
         context_class=dict,
         logger_factory=structlog.stdlib.LoggerFactory(),
@@ -28,11 +31,7 @@ def configure_logging() -> None:
         cache_logger_on_first_use=True,
     )
 
-    logging.basicConfig(
-        format="%(message)s",
-        stream=sys.stdout,
-        level=log_level,
-    )
+    logging.basicConfig(format="%(message)s", stream=sys.stdout, level=log_level)
 
     for logger_name in ["uvicorn", "uvicorn.error", "uvicorn.access", "fastapi"]:
         logging.getLogger(logger_name).handlers = []

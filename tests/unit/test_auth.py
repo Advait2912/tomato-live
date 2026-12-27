@@ -1,5 +1,6 @@
 import pytest
 from httpx import AsyncClient
+
 from app.models.user import User
 
 
@@ -42,8 +43,7 @@ async def test_register_rider(client: AsyncClient):
 @pytest.mark.asyncio
 async def test_login(client: AsyncClient, test_customer: User, auth_headers_customer: dict):
     response = await client.post(
-        "/api/auth/login",
-        json={"email": test_customer.email, "password": "test1234"},
+        "/api/auth/login", json={"email": test_customer.email, "password": "test1234"}
     )
     assert response.status_code == 200
     data = response.json()
@@ -53,7 +53,6 @@ async def test_login(client: AsyncClient, test_customer: User, auth_headers_cust
 @pytest.mark.asyncio
 async def test_login_invalid_password(client: AsyncClient, test_customer: User):
     response = await client.post(
-        "/api/auth/login",
-        json={"email": test_customer.email, "password": "wrongpassword"},
+        "/api/auth/login", json={"email": test_customer.email, "password": "wrongpassword"}
     )
     assert response.status_code == 401

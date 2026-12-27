@@ -1,13 +1,20 @@
 import uuid
+
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.security import create_access_token, get_password_hash
-from app.models.user import User, UserRole
 from app.models.rider import Rider, RiderStatus
-from app.schemas.eval import EvalActorsRequest, EvalActorsResponse, EvalRider, EvalRestaurant, EvalCustomer
+from app.models.user import User, UserRole
+from app.schemas.eval import (
+    EvalActorsRequest,
+    EvalActorsResponse,
+    EvalCustomer,
+    EvalRestaurant,
+    EvalRider,
+)
 
 router = APIRouter()
 settings = get_settings()
@@ -18,17 +25,16 @@ _EVAL_PASSWORD_HASH = None
 def _get_eval_password_hash() -> str:
     global _EVAL_PASSWORD_HASH
     if _EVAL_PASSWORD_HASH is None:
-        _EVAL_PASSWORD_HASH = get_password_hash("t123")
+        _EVAL_PASSWORD_HASH = get_password_hash(uuid.uuid4().hex)
     return _EVAL_PASSWORD_HASH
 
 
 @router.post("/actors", response_model=EvalActorsResponse)
-async def generate_eval_actors(
-    request: EvalActorsRequest,
-    db: AsyncSession = Depends(get_db),
-):
+async def generate_eval_actors(request: EvalActorsRequest, db: AsyncSession = Depends(get_db)):
     if not settings.EVAL_ENABLED:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Evaluation endpoint disabled")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Evaluation endpoint disabled"
+        )
 
     riders = []
     restaurants = []
@@ -38,8 +44,8 @@ async def generate_eval_actors(
         rider_id = str(uuid.uuid4())
         user = User(
             id=rider_id,
-            email=f"r{i}_{uuid.uuid4().hex[:6]}@eval.test",
-            phone=f"+91900{uuid.uuid4().int % 1000000:06d}",
+            email=f"r{i}_{uuid.uuid4().hex}@eval.test",
+            phone=f"+91900{uuid.uuid4().int % 10000000000:010d}",
             password_hash=_get_eval_password_hash(),
             full_name=f"Eval Rider {i}",
             role=UserRole.RIDER,
@@ -47,10 +53,7 @@ async def generate_eval_actors(
         db.add(user)
 
         rider = Rider(
-            id=rider_id,
-            capacity=request.rider_capacity,
-            current_load=0,
-            status=RiderStatus.ONLINE,
+            id=rider_id, capacity=request.rider_capacity, current_load=0, status=RiderStatus.ONLINE
         )
         db.add(rider)
 
@@ -61,8 +64,8 @@ async def generate_eval_actors(
         restaurant_id = str(uuid.uuid4())
         user = User(
             id=restaurant_id,
-            email=f"rest{i}_{uuid.uuid4().hex[:6]}@eval.test",
-            phone=f"+91910{uuid.uuid4().int % 1000000:06d}",
+            email=f"rest{i}_{uuid.uuid4().hex}@eval.test",
+            phone=f"+91910{uuid.uuid4().int % 10000000000:010d}",
             password_hash=_get_eval_password_hash(),
             full_name=f"Eval Restaurant {i}",
             role=UserRole.RESTAURANT,
@@ -76,8 +79,8 @@ async def generate_eval_actors(
         customer_id = str(uuid.uuid4())
         user = User(
             id=customer_id,
-            email=f"cust{i}_{uuid.uuid4().hex[:6]}@eval.test",
-            phone=f"+91920{uuid.uuid4().int % 1000000:06d}",
+            email=f"cust{i}_{uuid.uuid4().hex}@eval.test",
+            phone=f"+91920{uuid.uuid4().int % 10000000000:010d}",
             password_hash=_get_eval_password_hash(),
             full_name=f"Eval Customer {i}",
             role=UserRole.CUSTOMER,

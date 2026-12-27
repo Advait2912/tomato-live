@@ -1,14 +1,12 @@
 import asyncio
 import signal
-import sys
-from datetime import datetime, timezone
-from sqlalchemy import select, text
+from contextlib import suppress
+
+from sqlalchemy import text
 
 from app.core.config import get_settings
 from app.core.database import async_session_maker, init_db
 from app.core.logging import configure_logging, get_logger
-from app.models.order import Order, OrderStatus
-from app.models.offer import Offer, OfferStatus
 from app.services.dispatch_service import DispatchService
 from app.services.location_service import LocationService
 
@@ -18,7 +16,8 @@ logger = get_logger(__name__)
 
 async def free_slots(db):
     """Count fresh online slots once per cycle. Locked offer checks remain authoritative."""
-    return await db.scalar(text("""
+    return await db.scalar(
+        text("""
         SELECT COALESCE(SUM(GREATEST(0, r.capacity - r.current_load - COALESCE(p.n, 0))), 0)
         FROM riders r
         LEFT JOIN (
@@ -27,7 +26,9 @@ async def free_slots(db):
         ) p ON p.rider_id = r.id
         WHERE r.status = 'online'
           AND r.last_location_update > NOW() - make_interval(secs => :seconds)
-    """), {"seconds": settings.RIDER_OFFLINE_THRESHOLD_SECONDS})
+    """),
+        {"seconds": settings.RIDER_OFFLINE_THRESHOLD_SECONDS},
+    )
 
 
 def schedule(rows, slots):
@@ -84,7 +85,7 @@ class DispatchWorker:
 
     async def _process_ready_orders(self):
         async with async_session_maker() as db:
-            # Select only order IDs to avoid ORM hydration bugs with raw text()
+            # Fetch only the fields used to schedule this cycle.
             query = text("""
                 SELECT o.id, o.ready_at, o.created_at FROM orders o
                 LEFT JOIN offers off ON off.order_id = o.id AND off.status IN ('pending', 'accepted')
@@ -104,19 +105,20 @@ class DispatchWorker:
         sem = asyncio.Semaphore(max(1, settings.DISPATCH_WORKER_CONCURRENCY))
 
         async def _dispatch_one(oid: str) -> bool:
-            async with sem:
-                async with async_session_maker() as session:
-                    try:
-                        return await DispatchService(session).dispatch_order(oid)
-                    except Exception as e:
-                        logger.error("Failed to dispatch order", order_id=oid, error=str(e))
+            async with sem, async_session_maker() as session:
+                try:
+                    return await DispatchService(session).dispatch_order(oid)
+                except Exception as e:
+                    logger.error("Failed to dispatch order", order_id=oid, error=str(e))
 
-                        return False
+                    return False
 
         # Let the oldest waiting orders compete for scarce slots first.
         width = wave_size(len(order_ids), slots, settings.DISPATCH_WORKER_CONCURRENCY)
         for start in range(0, len(order_ids), width):
-            issued = await asyncio.gather(*(_dispatch_one(oid) for oid in order_ids[start:start + width]))
+            issued = await asyncio.gather(
+                *(_dispatch_one(oid) for oid in order_ids[start : start + width])
+            )
             if surge and slots > 0:
                 slots -= sum(issued)
                 if slots <= 0:
@@ -166,10 +168,8 @@ async def main():
         asyncio.create_task(worker.stop())
 
     for sig in (signal.SIGTERM, signal.SIGINT):
-        try:
+        with suppress(NotImplementedError):
             asyncio.get_event_loop().add_signal_handler(sig, signal_handler)
-        except NotImplementedError:
-            pass
 
     try:
         await worker.start()

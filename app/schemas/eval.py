@@ -1,5 +1,4 @@
-from typing import Optional
-from pydantic import BaseModel, Field, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class EvalActorBase(BaseModel):
@@ -30,9 +29,9 @@ class EvalActorsRequest(BaseModel):
     riders: int = Field(..., ge=1, le=1000)
     restaurants: int = Field(..., ge=1, le=1000)
     customers: int = Field(..., ge=1, le=1000)
-    near: Optional[EvalCoordinates] = None
-    near_lat: Optional[float] = Field(default=None, ge=-90, le=90, alias="lat")
-    near_lng: Optional[float] = Field(default=None, ge=-180, le=180, alias="lng")
+    near: EvalCoordinates | None = None
+    near_lat: float | None = Field(default=None, ge=-90, le=90, alias="lat")
+    near_lng: float | None = Field(default=None, ge=-180, le=180, alias="lng")
     rider_capacity: int = Field(default=2, ge=1, le=10)
 
     @model_validator(mode="after")

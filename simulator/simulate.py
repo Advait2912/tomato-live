@@ -3,6 +3,7 @@
 Simulator for Tomato Live - drives eval actors, orders, concurrent GPS updates,
 rider disconnect/reconnect, offer acceptance, expiry/retry, and SSE tracking.
 """
+
 import argparse
 import asyncio
 import hashlib
@@ -12,7 +13,7 @@ import os
 import random
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from decimal import Decimal
 
 import httpx
@@ -20,7 +21,6 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core.security import create_access_token, get_password_hash
-from app.models.order import Order, OrderStatus
 from app.models.rider import Rider, RiderStatus
 from app.models.user import User, UserRole
 
@@ -28,13 +28,12 @@ BASE_LAT = 26.85
 BASE_LNG = 80.95
 
 
-def random_location(base_lat: float = BASE_LAT, base_lng: float = BASE_LNG) -> tuple[Decimal, Decimal]:
+def random_location(
+    base_lat: float = BASE_LAT, base_lng: float = BASE_LNG
+) -> tuple[Decimal, Decimal]:
     lat_offset = random.uniform(-0.02, 0.02)
     lng_offset = random.uniform(-0.02, 0.02)
-    return (
-        Decimal(f"{base_lat + lat_offset:.6f}"),
-        Decimal(f"{base_lng + lng_offset:.6f}"),
-    )
+    return (Decimal(f"{base_lat + lat_offset:.6f}"), Decimal(f"{base_lng + lng_offset:.6f}"))
 
 
 def _assert_safe_db_url(db_url: str) -> None:
@@ -93,11 +92,7 @@ async def create_actors_via_api(
 
 
 async def create_actors_direct_db(
-    db_url: str,
-    num_riders: int,
-    num_restaurants: int,
-    num_customers: int,
-    rider_capacity: int = 2,
+    db_url: str, num_riders: int, num_restaurants: int, num_customers: int, rider_capacity: int = 2
 ) -> tuple[list[dict], list[dict], list[dict]]:
     _assert_safe_db_url(db_url)
     engine = create_async_engine(db_url)
@@ -120,12 +115,7 @@ async def create_actors_direct_db(
             )
             await db.flush()
             db.add(
-                Rider(
-                    id=uid,
-                    capacity=rider_capacity,
-                    current_load=0,
-                    status=RiderStatus.ONLINE,
-                )
+                Rider(id=uid, capacity=rider_capacity, current_load=0, status=RiderStatus.ONLINE)
             )
             token = create_access_token({"sub": uid, "role": "rider"})
             lat, lng = random_location()
@@ -154,7 +144,9 @@ async def create_actors_direct_db(
                 )
             )
             token = create_access_token({"sub": uid, "role": "restaurant"})
-            restaurants.append({"id": uid, "token": token, "headers": {"Authorization": f"Bearer {token}"}})
+            restaurants.append(
+                {"id": uid, "token": token, "headers": {"Authorization": f"Bearer {token}"}}
+            )
 
         for i in range(num_customers):
             uid = str(uuid.uuid4())
@@ -169,7 +161,9 @@ async def create_actors_direct_db(
                 )
             )
             token = create_access_token({"sub": uid, "role": "customer"})
-            customers.append({"id": uid, "token": token, "headers": {"Authorization": f"Bearer {token}"}})
+            customers.append(
+                {"id": uid, "token": token, "headers": {"Authorization": f"Bearer {token}"}}
+            )
 
         await db.commit()
     await engine.dispose()
@@ -178,7 +172,7 @@ async def create_actors_direct_db(
 
 def _sign_webhook(raw_body: bytes, secret: str) -> str:
     ts = int(time.time())
-    sig = hmac.new(secret.encode("utf-8"), f"{ts}.".encode("utf-8") + raw_body, hashlib.sha256).hexdigest()
+    sig = hmac.new(secret.encode("utf-8"), f"{ts}.".encode() + raw_body, hashlib.sha256).hexdigest()
     return f"t={ts},v1={sig}"
 
 
@@ -231,7 +225,10 @@ async def create_orders_via_api(
             wr = await client.post(
                 "/api/payments/webhook",
                 content=wh_body,
-                headers={"Content-Type": "application/json", "X-Signature": _sign_webhook(wh_body, secret)},
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Signature": _sign_webhook(wh_body, secret),
+                },
             )
             if wr.status_code != 200:
                 return None
@@ -283,7 +280,7 @@ async def send_gps_tick(
                     "accuracy": 10.0,
                     "heading": random.uniform(0, 360),
                     "speed": random.uniform(0, 10),
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "timestamp": datetime.now(UTC).isoformat(),
                 },
                 headers=rider["headers"],
             )
@@ -299,10 +296,7 @@ async def send_gps_tick(
 
 
 async def poll_and_accept_offers(
-    client: httpx.AsyncClient,
-    riders: list[dict],
-    concurrency: int = 20,
-    accept_rate: float = 0.85,
+    client: httpx.AsyncClient, riders: list[dict], concurrency: int = 20, accept_rate: float = 0.85
 ) -> tuple[int, int]:
     sem = asyncio.Semaphore(concurrency)
     accepted = 0
@@ -346,9 +340,7 @@ async def poll_and_accept_offers(
 
 
 async def complete_deliveries(
-    client: httpx.AsyncClient,
-    riders: list[dict],
-    concurrency: int = 20,
+    client: httpx.AsyncClient, riders: list[dict], concurrency: int = 20
 ) -> tuple[int, int]:
     """Transition in-flight PICKED_UP orders to DELIVERED so riders release capacity."""
     sem = asyncio.Semaphore(concurrency)
@@ -378,7 +370,7 @@ async def complete_deliveries(
         return 0, 0
 
     outcomes = await asyncio.gather(*tasks)
-    for (rider, oid), ok in zip(pairs, outcomes):
+    for (rider, oid), ok in zip(pairs, outcomes, strict=False):
         if ok:
             delivered += 1
             rider["in_flight_orders"].remove(oid)
@@ -391,7 +383,9 @@ async def check_sse_tracking_once(client: httpx.AsyncClient, order_item: dict) -
     order_id = order_item["order"]["id"]
     headers = order_item["customer"]["headers"]
     try:
-        async with client.stream("GET", f"/api/orders/{order_id}/track", headers=headers, timeout=5.0) as resp:
+        async with client.stream(
+            "GET", f"/api/orders/{order_id}/track", headers=headers, timeout=5.0
+        ) as resp:
             if resp.status_code != 200:
                 return False
             async for line in resp.aiter_lines():
@@ -425,7 +419,9 @@ async def run_simulation(
                 db_url, num_riders, num_restaurants, num_customers
             )
 
-        orders = await create_orders_via_api(client, customers, restaurants, num_orders, concurrency=concurrency)
+        orders = await create_orders_via_api(
+            client, customers, restaurants, num_orders, concurrency=concurrency
+        )
         total_sent = 0
         total_skipped = 0
         total_accepted = 0
@@ -470,14 +466,18 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Tomato Live load/smoke simulator")
     parser.add_argument("--base-url", default=os.getenv("SIM_BASE_URL", "http://localhost:8000"))
     parser.add_argument("--db-url", default=os.getenv("SIM_DATABASE_URL"))
-    parser.add_argument("--direct-db", action="store_true", help="Create actors directly in SIM_DATABASE_URL")
+    parser.add_argument(
+        "--direct-db", action="store_true", help="Create actors directly in SIM_DATABASE_URL"
+    )
     parser.add_argument("--riders", type=int, default=100)
     parser.add_argument("--restaurants", type=int, default=10)
     parser.add_argument("--customers", type=int, default=50)
     parser.add_argument("--orders", type=int, default=200)
     parser.add_argument("--duration", type=int, default=60)
     parser.add_argument("--concurrency", type=int, default=20)
-    parser.add_argument("--smoke", action="store_true", help="Run small smoke profile (3 riders, 2 orders, 5s)")
+    parser.add_argument(
+        "--smoke", action="store_true", help="Run small smoke profile (3 riders, 2 orders, 5s)"
+    )
     args = parser.parse_args()
 
     if args.smoke:

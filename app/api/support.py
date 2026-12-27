@@ -1,14 +1,12 @@
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.dependencies import get_current_user
 from app.core.database import get_db
 from app.core.exceptions import NotFoundError
-from app.models.order import Order, OrderStatus
-from app.models.rider import Rider
-from app.models.rider_location import RiderLocation
+from app.models.order import Order
 from app.schemas.support import SupportAskRequest, SupportAskResponse
-from app.api.dependencies import get_current_user
 from app.services.ai_support_service import AISupportService
 
 router = APIRouter()

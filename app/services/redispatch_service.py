@@ -1,4 +1,5 @@
 """Redispatch service for READY orders whose previous offers expired."""
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,9 +20,7 @@ class RedispatchService:
             Offer.status.in_([OfferStatus.PENDING.value, OfferStatus.ACCEPTED.value])
         )
         expired_offer_orders = (
-            select(Offer.order_id)
-            .where(Offer.status == OfferStatus.EXPIRED.value)
-            .distinct()
+            select(Offer.order_id).where(Offer.status == OfferStatus.EXPIRED.value).distinct()
         )
         order_ids = list(
             (
@@ -32,7 +31,9 @@ class RedispatchService:
                     .where(Order.id.in_(expired_offer_orders))
                     .where(~Order.id.in_(active_offer_orders))
                 )
-            ).scalars().all()
+            )
+            .scalars()
+            .all()
         )
 
         redispatched = 0

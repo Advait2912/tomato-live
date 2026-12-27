@@ -1,13 +1,14 @@
-from fastapi import APIRouter, Depends, HTTPException, Request, status
-from fastapi.responses import StreamingResponse
-from sqlalchemy.ext.asyncio import AsyncSession
 import asyncio
 import json
 
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import StreamingResponse
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.dependencies import get_current_user
 from app.core.database import get_db
 from app.core.exceptions import NotFoundError
 from app.models.order import Order
-from app.api.dependencies import get_current_user
 from app.services.tracking_service import TrackingService
 
 router = APIRouter()
@@ -22,6 +23,7 @@ async def track_order(
 ):
     # Verify order exists and user has access
     from sqlalchemy import select
+
     result = await db.execute(select(Order).where(Order.id == order_id))
     order = result.scalar_one_or_none()
 
@@ -52,7 +54,7 @@ async def track_order(
                     event = await asyncio.wait_for(queue.get(), timeout=30.0)
                     yield f"event: {event['event_type']}\n"
                     yield f"data: {json.dumps(event, default=str)}\n\n"
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     # Send keepalive
                     yield ":keepalive\n\n"
                 except Exception:

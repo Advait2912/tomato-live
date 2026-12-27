@@ -4,6 +4,7 @@ All rider state mutations (OFFLINE <-> ONLINE <-> BUSY) must flow through
 this helper so capacity invariants stay consistent across API handlers,
 dispatch workers, and background offline detection.
 """
+
 from app.models.rider import Rider, RiderStatus
 
 

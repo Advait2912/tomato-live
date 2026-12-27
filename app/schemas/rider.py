@@ -1,16 +1,17 @@
 from datetime import datetime
 from decimal import Decimal
-from typing import Optional
-from pydantic import BaseModel, Field, ConfigDict
+
+from pydantic import BaseModel, ConfigDict, Field
+
 from app.models.rider import RiderStatus
 
 
 class RiderLocationUpdate(BaseModel):
     latitude: Decimal = Field(..., ge=-90, le=90, decimal_places=6)
     longitude: Decimal = Field(..., ge=-180, le=180, decimal_places=6)
-    accuracy: Optional[float] = Field(default=None, ge=0)
-    heading: Optional[float] = Field(default=None, ge=0, le=360)
-    speed: Optional[float] = Field(default=None, ge=0)
+    accuracy: float | None = Field(default=None, ge=0)
+    heading: float | None = Field(default=None, ge=0, le=360)
+    speed: float | None = Field(default=None, ge=0)
     timestamp: datetime
 
 
@@ -22,9 +23,9 @@ class RiderResponse(BaseModel):
     capacity: int
     current_load: int
     status: RiderStatus
-    vehicle_type: Optional[str] = None
-    license_plate: Optional[str] = None
-    last_location_update: Optional[datetime] = None
+    vehicle_type: str | None = None
+    license_plate: str | None = None
+    last_location_update: datetime | None = None
     created_at: datetime
     updated_at: datetime
 

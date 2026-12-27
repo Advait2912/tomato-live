@@ -1,7 +1,11 @@
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
 
+from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from starlette.exceptions import HTTPException
+
+from app.api import auth, evaluation, orders, payments, riders, support, tracking
 from app.core.config import get_settings
 from app.core.database import close_db, init_db
 from app.core.exceptions import (
@@ -9,11 +13,11 @@ from app.core.exceptions import (
     app_exception_handler,
     generic_exception_handler,
     http_exception_handler,
+    validation_exception_handler,
 )
 from app.core.logging import configure_logging, get_logger
 from app.core.rate_limit import RateLimitMiddleware
 from app.services.tracking_service import start_pubsub_listener, stop_pubsub_listener
-from app.api import orders, riders, payments, support, evaluation, auth, tracking
 
 settings = get_settings()
 logger = get_logger(__name__)
@@ -54,6 +58,7 @@ def create_app() -> FastAPI:
     )
     app.add_middleware(RateLimitMiddleware)
 
+    app.add_exception_handler(RequestValidationError, validation_exception_handler)
     app.add_exception_handler(AppException, app_exception_handler)
     app.add_exception_handler(HTTPException, http_exception_handler)
     app.add_exception_handler(Exception, generic_exception_handler)
@@ -69,6 +74,7 @@ def create_app() -> FastAPI:
     @app.get("/", include_in_schema=False)
     async def home():
         from fastapi.responses import RedirectResponse
+
         return RedirectResponse("/docs")
 
     @app.get("/health", tags=["health"])

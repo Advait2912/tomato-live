@@ -1,5 +1,6 @@
-from typing import Generic, TypeVar, Optional
-from pydantic import BaseModel, Field, ConfigDict
+from typing import Generic, TypeVar
+
+from pydantic import BaseModel, ConfigDict
 
 T = TypeVar("T")
 
@@ -19,4 +20,4 @@ class ErrorResponse(BaseModel):
 
     code: str
     message: str
-    details: Optional[dict] = None
+    details: dict | None = None

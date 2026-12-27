@@ -34,13 +34,26 @@ addopts = "-v --tb=short"
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+[tool.ruff.lint]
 select = [
     "E", "F", "I", "W", "UP", "B", "C4", "SIM", "T20", "PIE",
 ]
 ignore = [
     "E501",  # Line too long (handled by formatter)
 ]
-per-file-ignores = { "tests/*" = ["S101", "S106"] }
+# FastAPI evaluates these dependency declarations when it builds the route.
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Header", "fastapi.Query"]
+
+[tool.ruff.lint.per-file-ignores]
+# Environment variables have to be set before importing application settings.
+"tests/conftest.py" = ["E402"]
+"scripts/verify_300_100.py" = ["E402", "T201"]
+"scripts/aws_stress.py" = ["T201"]
+"simulator/simulate.py" = ["T201"]
+
+[tool.ruff.lint.isort]
+split-on-trailing-comma = false
 
 [tool.ruff.format]
 quote-style = "double"

@@ -1,6 +1,6 @@
+from datetime import UTC, datetime
+
 import pytest
-from datetime import datetime, timezone
-from decimal import Decimal
 from httpx import AsyncClient
 
 
@@ -14,7 +14,7 @@ async def test_update_rider_location(client: AsyncClient, auth_headers_rider: di
             "accuracy": 10.0,
             "heading": 90.0,
             "speed": 5.0,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": datetime.now(UTC).isoformat(),
         },
         headers=auth_headers_rider,
     )

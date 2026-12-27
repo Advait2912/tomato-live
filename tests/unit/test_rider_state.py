@@ -1,5 +1,6 @@
 """Unit tests for RiderStateMachine transitions and Redis-fallback resilience."""
-from datetime import datetime, timezone
+
+from datetime import UTC, datetime
 from decimal import Decimal
 from unittest.mock import AsyncMock, patch
 
@@ -63,7 +64,7 @@ def test_go_offline_only_transitions_online_riders():
 async def test_get_nearest_riders_falls_back_to_postgis_when_redis_fails(
     db_session: AsyncSession, test_rider: User
 ):
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     db_session.add(
         RiderLocation(
             id="loc-fb-1",
@@ -88,6 +89,7 @@ async def test_get_nearest_riders_falls_back_to_postgis_when_redis_fails(
 @pytest.mark.asyncio
 async def test_tracking_service_publishes_to_redis_pubsub(db_session: AsyncSession):
     import json
+
     from app.core.config import get_settings
     from app.services.location_service import _get_redis_client
     from app.services.tracking_service import TrackingService, order_events_channel
@@ -118,12 +120,7 @@ async def test_tracking_service_publishes_to_redis_pubsub(db_session: AsyncSessi
 
 
 def test_dispatch_facade_delegates_to_decomposed_services():
-    from app.services import (
-        DispatchEngine,
-        DispatchService,
-        OfferManager,
-        RedispatchService,
-    )
+    from app.services import DispatchEngine, DispatchService, OfferManager, RedispatchService
 
     svc = DispatchService(db=None)  # type: ignore[arg-type]
     assert isinstance(svc.engine, DispatchEngine)

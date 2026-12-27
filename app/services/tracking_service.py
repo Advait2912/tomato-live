@@ -1,16 +1,17 @@
 import asyncio
 import json
 import uuid
-from datetime import datetime, timezone
-from typing import Optional, Dict, Set
-from sqlalchemy.ext.asyncio import AsyncSession
+from contextlib import suppress
+from datetime import UTC, datetime
+
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.models.order import Order, OrderStatus
-from app.models.tracking import OrderTracking
 from app.models.rider_location import RiderLocation
+from app.models.tracking import OrderTracking
 from app.services.eta_service import ETAService
 from app.services.location_service import _get_redis_client
 
@@ -20,9 +21,9 @@ logger = get_logger(__name__)
 # Events are also published to Redis channel `order:{order_id}:events` tagged
 # with `_origin` so remote workers deliver them without duplicating local events.
 _PROCESS_ID = uuid.uuid4().hex
-_subscriptions: Dict[str, Set[asyncio.Queue]] = {}
-_locks: Dict[str, asyncio.Lock] = {}
-_pubsub_task: Optional[asyncio.Task] = None
+_subscriptions: dict[str, set[asyncio.Queue]] = {}
+_locks: dict[str, asyncio.Lock] = {}
+_pubsub_task: asyncio.Task | None = None
 
 
 def order_events_channel(order_id: str) -> str:
@@ -71,10 +72,13 @@ async def _pubsub_listener_loop() -> None:
             oid = data.get("order_id")
             if oid and oid in _subscriptions:
                 # Only the API process serving an interested client needs this ETA.
-                if (data.get("event_type") == "status_update"
-                        and data.get("status") in ("READY", "PICKED_UP")
-                        and data.get("eta_seconds") is None):
+                if (
+                    data.get("event_type") == "status_update"
+                    and data.get("status") in ("READY", "PICKED_UP")
+                    and data.get("eta_seconds") is None
+                ):
                     from app.core.database import async_session_maker
+
                     try:
                         async with async_session_maker() as db:
                             data["eta_seconds"] = await ETAService(db).calculate_eta_by_id(oid)
@@ -103,10 +107,8 @@ async def stop_pubsub_listener() -> None:
     global _pubsub_task
     if _pubsub_task is not None and not _pubsub_task.done():
         _pubsub_task.cancel()
-        try:
+        with suppress(asyncio.CancelledError):
             await _pubsub_task
-        except asyncio.CancelledError:
-            pass
     _pubsub_task = None
 
 
@@ -121,10 +123,7 @@ class TrackingService:
         return _locks[order_id]
 
     async def subscribe(
-        self,
-        order_id: str,
-        user_id: str,
-        order: Optional[Order] = None,
+        self, order_id: str, user_id: str, order: Order | None = None
     ) -> asyncio.Queue:
         if order is None:
             order = await self._get_order_with_auth(order_id, user_id)
@@ -159,7 +158,7 @@ class TrackingService:
             "order_id": order.id,
             "status": order.status.value,
             "eta_seconds": eta,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": datetime.now(UTC).isoformat(),
         }
         if tracking.rider_latitude and tracking.rider_longitude:
             event["event_type"] = "location_update"
@@ -170,17 +169,15 @@ class TrackingService:
             if tracking.rider_speed:
                 event["rider_speed"] = tracking.rider_speed
 
-        try:
+        with suppress(asyncio.QueueFull):
             queue.put_nowait(event)
-        except asyncio.QueueFull:
-            pass
 
     async def broadcast_location_update(self, order_id: str, rider_location: RiderLocation) -> None:
         tracking = await self._get_or_create_tracking(order_id)
         tracking.rider_latitude = rider_location.latitude
         tracking.rider_longitude = rider_location.longitude
         tracking.last_location_update = rider_location.timestamp
-        tracking.updated_at = datetime.now(timezone.utc)
+        tracking.updated_at = datetime.now(UTC)
 
         # Sessions disable autoflush. ETA must use this ping, not the previous one.
         await self.db.flush()
@@ -197,7 +194,7 @@ class TrackingService:
             "rider_heading": rider_location.heading,
             "rider_speed": rider_location.speed,
             "eta_seconds": eta,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": datetime.now(UTC).isoformat(),
         }
 
         await self._broadcast(order_id, event)
@@ -213,7 +210,7 @@ class TrackingService:
             "order_id": order_id,
             "status": status.value,
             "eta_seconds": eta,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": datetime.now(UTC).isoformat(),
         }
 
         await self._broadcast(order_id, event)
@@ -228,11 +225,13 @@ class TrackingService:
         try:
             redis_client = _get_redis_client(get_settings().REDIS_URL)
             envelope = {**event, "_origin": _PROCESS_ID}
-            await redis_client.publish(order_events_channel(order_id), json.dumps(envelope, default=str))
+            await redis_client.publish(
+                order_events_channel(order_id), json.dumps(envelope, default=str)
+            )
         except Exception as exc:
             logger.warning("Redis Pub/Sub publish failed", order_id=order_id, error=str(exc))
 
-    async def _get_order_with_auth(self, order_id: str, user_id: str) -> Optional[Order]:
+    async def _get_order_with_auth(self, order_id: str, user_id: str) -> Order | None:
         result = await self.db.execute(
             select(Order).where(
                 Order.id == order_id,
@@ -244,14 +243,13 @@ class TrackingService:
         return result.scalar_one_or_none()
 
     async def _get_or_create_tracking(self, order_id: str) -> OrderTracking:
-        result = await self.db.execute(select(OrderTracking).where(OrderTracking.order_id == order_id))
+        result = await self.db.execute(
+            select(OrderTracking).where(OrderTracking.order_id == order_id)
+        )
         tracking = result.scalar_one_or_none()
 
         if not tracking:
-            tracking = OrderTracking(
-                id=str(order_id),
-                order_id=order_id,
-            )
+            tracking = OrderTracking(id=str(order_id), order_id=order_id)
             self.db.add(tracking)
             await self.db.flush()
 

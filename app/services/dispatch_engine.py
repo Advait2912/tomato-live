@@ -1,6 +1,6 @@
 """Core dispatch engine: nearest eligible rider selection and order assignment."""
-from datetime import datetime, timezone
-from typing import List
+
+from datetime import UTC, datetime
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -57,14 +57,14 @@ class DispatchEngine:
 
         return False
 
-    async def find_eligible_riders(self, order: Order) -> List[Rider]:
+    async def find_eligible_riders(self, order: Order) -> list[Rider]:
         """Return ONLINE riders with free effective capacity, ordered nearest-first.
 
         Expands the candidate limit within DISPATCH_SEARCH_RADIUS_KM so that >20
         nearby ineligible (full/offline/prior-failed) riders never hide a free
         eligible rider further out inside the radius.
         """
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         prior_failed_riders = set(
             (
                 await self.db.execute(
@@ -73,7 +73,9 @@ class DispatchEngine:
                         Offer.status.in_([OfferStatus.EXPIRED.value, OfferStatus.REJECTED.value]),
                     )
                 )
-            ).scalars().all()
+            )
+            .scalars()
+            .all()
         )
 
         # Expand search window progressively until eligible riders are found or radius exhausted
@@ -112,7 +114,9 @@ class DispatchEngine:
                             .where(Rider.status == RiderStatus.ONLINE.value)
                             .where(Rider.current_load < Rider.capacity)
                         )
-                    ).scalars().all()
+                    )
+                    .scalars()
+                    .all()
                     if (r.current_load + pending_counts.get(r.id, 0)) < r.capacity
                 ]
                 if riders:

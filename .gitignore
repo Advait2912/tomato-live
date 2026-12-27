@@ -52,3 +52,4 @@ coverage.xml
 
 # Migrations (keep alembic versions but ignore __pycache__)
 migrations/versions/__pycache__/
+.ruff_cache/

@@ -1,6 +1,6 @@
-from datetime import datetime, timedelta, timezone
-from typing import Optional
-from jose import jwt, JWTError
+from datetime import UTC, datetime, timedelta
+
+from jose import JWTError, jwt
 from passlib.context import CryptContext
 from pydantic import BaseModel
 
@@ -15,7 +15,7 @@ class TokenData(BaseModel):
     sub: str
     role: str
     exp: datetime
-    type: Optional[str] = None
+    type: str | None = None
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
@@ -26,12 +26,12 @@ def get_password_hash(password: str) -> str:
     return pwd_context.hash(password)
 
 
-def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
+def create_access_token(data: dict, expires_delta: timedelta | None = None) -> str:
     to_encode = data.copy()
     if expires_delta:
-        expire = datetime.now(timezone.utc) + expires_delta
+        expire = datetime.now(UTC) + expires_delta
     else:
-        expire = datetime.now(timezone.utc) + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+        expire = datetime.now(UTC) + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
     to_encode.update({"exp": expire})
     encoded_jwt = jwt.encode(to_encode, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
     return encoded_jwt
@@ -39,13 +39,13 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -
 
 def create_refresh_token(data: dict) -> str:
     to_encode = data.copy()
-    expire = datetime.now(timezone.utc) + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
+    expire = datetime.now(UTC) + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
     to_encode.update({"exp": expire, "type": "refresh"})
     encoded_jwt = jwt.encode(to_encode, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
     return encoded_jwt
 
 
-def decode_token(token: str) -> Optional[TokenData]:
+def decode_token(token: str) -> TokenData | None:
     try:
         payload = jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
         return TokenData(**payload)
@@ -53,9 +53,11 @@ def decode_token(token: str) -> Optional[TokenData]:
         return None
 
 
-def verify_webhook_signature(payload: bytes, signature_header: str, secret: str, tolerance_seconds: int = 300) -> bool:
-    import hmac
+def verify_webhook_signature(
+    payload: bytes, signature_header: str, secret: str, tolerance_seconds: int = 300
+) -> bool:
     import hashlib
+    import hmac
     import time
 
     try:
@@ -74,7 +76,7 @@ def verify_webhook_signature(payload: bytes, signature_header: str, secret: str,
         if abs(time.time() - t) > tolerance_seconds:
             return False
 
-        signed_payload = f"{t}.".encode("utf-8") + payload
+        signed_payload = f"{t}.".encode() + payload
         expected = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
         return hmac.compare_digest(expected, v1)
     except (ValueError, IndexError):

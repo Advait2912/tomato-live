@@ -1,6 +1,6 @@
 import asyncio
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -31,7 +31,7 @@ async def _make_rider_at(
         email=f"p5r_{unique}@test.com",
         phone=f"+91700{digits}",
         password_hash=get_password_hash("test1234"),
-        full_name="Phase 5 Rider",
+        full_name="Concurrency test rider",
         role=UserRole.RIDER,
     )
     db.add(user)
@@ -45,7 +45,7 @@ async def _make_rider_at(
         json={
             "latitude": lat,
             "longitude": lng,
-            "timestamp": (ts or datetime.now(timezone.utc)).isoformat(),
+            "timestamp": (ts or datetime.now(UTC)).isoformat(),
         },
         headers=hdr,
     )
@@ -53,11 +53,7 @@ async def _make_rider_at(
 
 
 async def _make_order_at(
-    db: AsyncSession,
-    customer_id: str,
-    restaurant_id: str,
-    lat: str,
-    lng: str,
+    db: AsyncSession, customer_id: str, restaurant_id: str, lat: str, lng: str
 ) -> str:
     order = Order(
         id=str(uuid.uuid4()),
@@ -80,7 +76,7 @@ async def _make_order_at(
 
 
 async def _assert_capacity_invariant(sf, rider_id: str) -> tuple[int, int, int]:
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     async with sf() as db:
         rider = (await db.execute(select(Rider).where(Rider.id == rider_id))).scalar_one()
         active_pending = int(
@@ -104,11 +100,19 @@ async def _assert_capacity_invariant(sf, rider_id: str) -> tuple[int, int, int]:
 
 @pytest.mark.asyncio
 async def test_p5_two_workers_reserving_same_rider_simultaneously(
-    client: AsyncClient, test_session_factory, db_session: AsyncSession, test_customer, test_restaurant
+    client: AsyncClient,
+    test_session_factory,
+    db_session: AsyncSession,
+    test_customer,
+    test_restaurant,
 ):
     rider_id, _ = await _make_rider_at(client, db_session, "24.100000", "83.100000", capacity=1)
-    o1 = await _make_order_at(db_session, test_customer.id, test_restaurant.id, "24.100000", "83.100000")
-    o2 = await _make_order_at(db_session, test_customer.id, test_restaurant.id, "24.100000", "83.100000")
+    o1 = await _make_order_at(
+        db_session, test_customer.id, test_restaurant.id, "24.100000", "83.100000"
+    )
+    o2 = await _make_order_at(
+        db_session, test_customer.id, test_restaurant.id, "24.100000", "83.100000"
+    )
 
     async def _disp(oid: str) -> bool:
         async with test_session_factory() as s:
@@ -121,11 +125,20 @@ async def test_p5_two_workers_reserving_same_rider_simultaneously(
 
 @pytest.mark.asyncio
 async def test_p5_simultaneous_accept_and_dispatch(
-    client: AsyncClient, make_isolated_client, test_session_factory, db_session: AsyncSession, test_customer, test_restaurant
+    client: AsyncClient,
+    make_isolated_client,
+    test_session_factory,
+    db_session: AsyncSession,
+    test_customer,
+    test_restaurant,
 ):
     rider_id, hdr = await _make_rider_at(client, db_session, "24.200000", "83.200000", capacity=1)
-    o1 = await _make_order_at(db_session, test_customer.id, test_restaurant.id, "24.200000", "83.200000")
-    o2 = await _make_order_at(db_session, test_customer.id, test_restaurant.id, "24.200000", "83.200000")
+    o1 = await _make_order_at(
+        db_session, test_customer.id, test_restaurant.id, "24.200000", "83.200000"
+    )
+    o2 = await _make_order_at(
+        db_session, test_customer.id, test_restaurant.id, "24.200000", "83.200000"
+    )
 
     async with test_session_factory() as s:
         assert await DispatchService(s).dispatch_order(o1) is True
@@ -148,11 +161,19 @@ async def test_p5_simultaneous_accept_and_dispatch(
 
 @pytest.mark.asyncio
 async def test_p5_offer_expiry_racing_with_new_offer_creation(
-    client: AsyncClient, test_session_factory, db_session: AsyncSession, test_customer, test_restaurant
+    client: AsyncClient,
+    test_session_factory,
+    db_session: AsyncSession,
+    test_customer,
+    test_restaurant,
 ):
     rider_id, _ = await _make_rider_at(client, db_session, "24.300000", "83.300000", capacity=1)
-    o1 = await _make_order_at(db_session, test_customer.id, test_restaurant.id, "24.300000", "83.300000")
-    o2 = await _make_order_at(db_session, test_customer.id, test_restaurant.id, "24.300000", "83.300000")
+    o1 = await _make_order_at(
+        db_session, test_customer.id, test_restaurant.id, "24.300000", "83.300000"
+    )
+    o2 = await _make_order_at(
+        db_session, test_customer.id, test_restaurant.id, "24.300000", "83.300000"
+    )
 
     # Seed an already-expired offer on o1
     db_session.add(
@@ -162,7 +183,7 @@ async def test_p5_offer_expiry_racing_with_new_offer_creation(
             rider_id=rider_id,
             status=OfferStatus.PENDING,
             sequence_number=1,
-            expires_at=datetime.now(timezone.utc) - timedelta(seconds=1),
+            expires_at=datetime.now(UTC) - timedelta(seconds=1),
         )
     )
     await db_session.commit()
@@ -182,11 +203,17 @@ async def test_p5_offer_expiry_racing_with_new_offer_creation(
 
 @pytest.mark.asyncio
 async def test_p5_multiple_pending_offers_respect_capacity_2(
-    client: AsyncClient, test_session_factory, db_session: AsyncSession, test_customer, test_restaurant
+    client: AsyncClient,
+    test_session_factory,
+    db_session: AsyncSession,
+    test_customer,
+    test_restaurant,
 ):
     rider_id, _ = await _make_rider_at(client, db_session, "24.400000", "83.400000", capacity=2)
     orders = [
-        await _make_order_at(db_session, test_customer.id, test_restaurant.id, "24.400000", "83.400000")
+        await _make_order_at(
+            db_session, test_customer.id, test_restaurant.id, "24.400000", "83.400000"
+        )
         for _ in range(5)
     ]
 
@@ -200,7 +227,7 @@ async def test_p5_multiple_pending_offers_respect_capacity_2(
     await _assert_capacity_invariant(test_session_factory, rider_id)
 
     # Next sequential dispatch pass fills remaining capacity up to exactly 2, never 3
-    for oid, won in zip(orders, results):
+    for oid, won in zip(orders, results, strict=False):
         if not won:
             await _disp(oid)
     load, pending, cap = await _assert_capacity_invariant(test_session_factory, rider_id)
@@ -209,11 +236,19 @@ async def test_p5_multiple_pending_offers_respect_capacity_2(
 
 @pytest.mark.asyncio
 async def test_p5_rider_disconnect_with_pending_offer_and_offline_cleanup(
-    client: AsyncClient, test_session_factory, db_session: AsyncSession, test_customer, test_restaurant
+    client: AsyncClient,
+    test_session_factory,
+    db_session: AsyncSession,
+    test_customer,
+    test_restaurant,
 ):
-    stale_ts = datetime.now(timezone.utc) - timedelta(seconds=120)
-    rider_id, _ = await _make_rider_at(client, db_session, "24.500000", "83.500000", capacity=1, ts=stale_ts)
-    o1 = await _make_order_at(db_session, test_customer.id, test_restaurant.id, "24.500000", "83.500000")
+    stale_ts = datetime.now(UTC) - timedelta(seconds=120)
+    rider_id, _ = await _make_rider_at(
+        client, db_session, "24.500000", "83.500000", capacity=1, ts=stale_ts
+    )
+    o1 = await _make_order_at(
+        db_session, test_customer.id, test_restaurant.id, "24.500000", "83.500000"
+    )
 
     # Seed pending offer while rider has stale timestamp
     db_session.add(
@@ -223,7 +258,7 @@ async def test_p5_rider_disconnect_with_pending_offer_and_offline_cleanup(
             rider_id=rider_id,
             status=OfferStatus.PENDING,
             sequence_number=1,
-            expires_at=datetime.now(timezone.utc) + timedelta(seconds=30),
+            expires_at=datetime.now(UTC) + timedelta(seconds=30),
         )
     )
     await db_session.commit()
@@ -239,11 +274,19 @@ async def test_p5_rider_disconnect_with_pending_offer_and_offline_cleanup(
 
 @pytest.mark.asyncio
 async def test_p5_delivery_releases_capacity_and_re_enables_rider(
-    client: AsyncClient, test_session_factory, db_session: AsyncSession, test_customer, test_restaurant
+    client: AsyncClient,
+    test_session_factory,
+    db_session: AsyncSession,
+    test_customer,
+    test_restaurant,
 ):
     rider_id, hdr = await _make_rider_at(client, db_session, "24.600000", "83.600000", capacity=1)
-    o1 = await _make_order_at(db_session, test_customer.id, test_restaurant.id, "24.600000", "83.600000")
-    o2 = await _make_order_at(db_session, test_customer.id, test_restaurant.id, "24.600000", "83.600000")
+    o1 = await _make_order_at(
+        db_session, test_customer.id, test_restaurant.id, "24.600000", "83.600000"
+    )
+    o2 = await _make_order_at(
+        db_session, test_customer.id, test_restaurant.id, "24.600000", "83.600000"
+    )
 
     async with test_session_factory() as s:
         assert await DispatchService(s).dispatch_order(o1) is True
@@ -258,7 +301,9 @@ async def test_p5_delivery_releases_capacity_and_re_enables_rider(
         assert await DispatchService(s).dispatch_order(o2) is False
 
     # Rider explicitly marks PICKED_UP, then DELIVERED
-    assert (await client.post(f"/api/orders/{o1}/status", json={"status": "PICKED_UP"}, headers=hdr)).status_code == 200
+    assert (
+        await client.post(f"/api/orders/{o1}/status", json={"status": "PICKED_UP"}, headers=hdr)
+    ).status_code == 200
     r_del = await client.post(f"/api/orders/{o1}/status", json={"status": "DELIVERED"}, headers=hdr)
     assert r_del.status_code == 200
 

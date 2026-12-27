@@ -1,4 +1,4 @@
-# Copy to ./Caddyfile and replace the domain placeholder before running docker-compose.prod.yml.
+# Copy to ./Caddyfile and set DOMAIN in .env before running docker-compose.prod.yml.
 # Example: 3.6.164.72.sslip.io (or your own DNS domain pointing to the server).
 {$DOMAIN} {
     reverse_proxy app:8000 {

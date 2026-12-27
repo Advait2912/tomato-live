@@ -1,10 +1,12 @@
 """Build a two-order itinerary from active assignments, without reserving capacity."""
+
+from math import atan2, cos, radians, sin, sqrt
+
 from sqlalchemy import select
 
 from app.core.config import get_settings
 from app.models.order import Order, OrderStatus
 
-from math import radians, sin, cos, sqrt, atan2
 
 def haversine(lat1, lon1, lat2, lon2):
     R = 6371.0
@@ -35,10 +37,13 @@ def plan_pair(orders):
 
 
 async def active_orders(db, rider_id):
-    result = await db.scalars(select(Order).where(
-        Order.rider_id == rider_id,
-        Order.status.in_([OrderStatus.READY, OrderStatus.PICKED_UP]),
-    ).order_by(Order.id))
+    result = await db.scalars(
+        select(Order)
+        .where(
+            Order.rider_id == rider_id, Order.status.in_([OrderStatus.READY, OrderStatus.PICKED_UP])
+        )
+        .order_by(Order.id)
+    )
     return list(result)
 
 
@@ -64,4 +69,4 @@ def remaining_km(position, order, pair):
         points.append(destination(stop))
         if stop.id == order.id:
             break
-    return sum(haversine(*a, *b) for a, b in zip(points, points[1:]))
+    return sum(haversine(*a, *b) for a, b in zip(points, points[1:], strict=False))

@@ -1,6 +1,7 @@
 """Tests verifying exact India AI Open brief contract, redispatch, AI tools, and rate limiting."""
+
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
@@ -39,7 +40,11 @@ async def test_eval_actors_accepts_nested_near_contract(client: AsyncClient):
 
 @pytest.mark.asyncio
 async def test_redispatch_moves_to_next_nearest_rider_after_expiry(
-    client: AsyncClient, test_session_factory, db_session: AsyncSession, test_customer, test_restaurant
+    client: AsyncClient,
+    test_session_factory,
+    db_session: AsyncSession,
+    test_customer,
+    test_restaurant,
 ):
     riders = []
     for idx, lat in enumerate(("20.100000", "20.102000")):
@@ -59,7 +64,11 @@ async def test_redispatch_moves_to_next_nearest_rider_after_expiry(
         hdr = {"Authorization": f"Bearer {create_access_token({'sub': user.id, 'role': 'rider'})}"}
         await client.post(
             f"/api/riders/{user.id}/location",
-            json={"latitude": lat, "longitude": "87.100000", "timestamp": datetime.now(timezone.utc).isoformat()},
+            json={
+                "latitude": lat,
+                "longitude": "87.100000",
+                "timestamp": datetime.now(UTC).isoformat(),
+            },
             headers=hdr,
         )
         riders.append(user.id)
@@ -96,7 +105,9 @@ async def test_redispatch_moves_to_next_nearest_rider_after_expiry(
         assert await DispatchService(s).redispatch_expired_orders() == 1
         active = (
             await s.execute(
-                select(Offer).where(Offer.order_id == order_id, Offer.status == OfferStatus.PENDING.value)
+                select(Offer).where(
+                    Offer.order_id == order_id, Offer.status == OfferStatus.PENDING.value
+                )
             )
         ).scalar_one()
         assert active.rider_id == riders[1]
@@ -104,7 +115,11 @@ async def test_redispatch_moves_to_next_nearest_rider_after_expiry(
 
 @pytest.mark.asyncio
 async def test_ai_support_tools_and_delay_classification(
-    client: AsyncClient, db_session: AsyncSession, test_customer, test_restaurant, auth_headers_customer
+    client: AsyncClient,
+    db_session: AsyncSession,
+    test_customer,
+    test_restaurant,
+    auth_headers_customer,
 ):
     order = Order(
         id=str(uuid.uuid4()),
@@ -138,7 +153,9 @@ async def test_ai_support_tools_and_delay_classification(
 
 @pytest.mark.asyncio
 async def test_rate_limiter_enforces_429_and_exempts_health(monkeypatch):
-    from httpx import ASGITransport, AsyncClient as HttpxClient
+    from httpx import ASGITransport
+    from httpx import AsyncClient as HttpxClient
+
     from app.main import create_app
 
     settings = get_settings()
@@ -149,9 +166,15 @@ async def test_rate_limiter_enforces_429_and_exempts_health(monkeypatch):
     async with HttpxClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
         assert (await ac.get("/health")).status_code == 200
         # 1st & 2nd auth requests pass limiter (may return 401/422)
-        r1 = await ac.post("/api/auth/login", json={"email": "x@y.com", "password": "wrongpassword"})
-        r2 = await ac.post("/api/auth/login", json={"email": "x@y.com", "password": "wrongpassword"})
-        r3 = await ac.post("/api/auth/login", json={"email": "x@y.com", "password": "wrongpassword"})
+        r1 = await ac.post(
+            "/api/auth/login", json={"email": "x@y.com", "password": "wrongpassword"}
+        )
+        r2 = await ac.post(
+            "/api/auth/login", json={"email": "x@y.com", "password": "wrongpassword"}
+        )
+        r3 = await ac.post(
+            "/api/auth/login", json={"email": "x@y.com", "password": "wrongpassword"}
+        )
         assert r1.status_code != 429
         assert r2.status_code != 429
         assert r3.status_code == 429

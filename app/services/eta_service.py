@@ -1,10 +1,9 @@
-from typing import Optional
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
 from app.models.order import Order
 from app.models.tracking import OrderTracking
-from app.core.config import get_settings
 from app.services.route_service import active_orders, plan_pair, remaining_km
 
 
@@ -13,7 +12,7 @@ class ETAService:
         self.db = db
         self.AVG_SPEED_KMH = 25.0
 
-    async def calculate_eta(self, order: Order) -> Optional[int]:
+    async def calculate_eta(self, order: Order) -> int | None:
         if order.status not in ["PICKED_UP", "READY"]:
             return None
 
@@ -40,7 +39,7 @@ class ETAService:
 
         return max(eta_seconds, 60)
 
-    async def calculate_eta_by_id(self, order_id: str) -> Optional[int]:
+    async def calculate_eta_by_id(self, order_id: str) -> int | None:
         result = await self.db.execute(select(Order).where(Order.id == order_id))
         order = result.scalar_one_or_none()
         if not order:

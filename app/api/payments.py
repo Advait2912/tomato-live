@@ -1,10 +1,11 @@
-from datetime import datetime, timezone
 import json
 import uuid
+from datetime import UTC, datetime
+
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
 
 from app.core.config import get_settings
 from app.core.database import get_db
@@ -13,7 +14,6 @@ from app.core.security import verify_webhook_signature
 from app.models.order import Order, OrderStatus
 from app.models.payment import Payment, PaymentStatus
 from app.schemas.payment import PaymentWebhookRequest
-
 from app.services.tracking_service import TrackingService
 
 router = APIRouter()
@@ -35,7 +35,9 @@ async def payment_webhook(
         payload = json.loads(raw_body)
         webhook_request = PaymentWebhookRequest(**payload)
     except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid payload")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid payload"
+        ) from None
 
     if webhook_request.type != "payment.succeeded":
         return {"status": "ignored"}
@@ -54,7 +56,7 @@ async def payment_webhook(
     if not order:
         raise NotFoundError("Order", webhook_request.data.order_id)
 
-    if abs(webhook_request.data.amount - float(order.total)) > 0.01:
+    if webhook_request.data.amount != order.total:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Amount mismatch")
 
     payment = Payment(
@@ -76,12 +78,14 @@ async def payment_webhook(
         err_text = str(exc.orig or exc).lower()
         if "provider_event_id" in err_text or "uq_payments_provider_event_id" in err_text:
             return {"status": "duplicate"}
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Payment processing failed")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Payment processing failed"
+        ) from exc
 
     changed = order.status == OrderStatus.PLACED
     if changed:
         order.status = OrderStatus.ACCEPTED
-        order.accepted_at = datetime.now(timezone.utc)
+        order.accepted_at = datetime.now(UTC)
 
     try:
         await db.commit()
@@ -90,7 +94,9 @@ async def payment_webhook(
         err_text = str(exc.orig or exc).lower()
         if "provider_event_id" in err_text or "uq_payments_provider_event_id" in err_text:
             return {"status": "duplicate"}
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Payment processing failed")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Payment processing failed"
+        ) from exc
 
     if changed:
         await TrackingService(db).broadcast_status_update(order.id, OrderStatus.ACCEPTED)

@@ -1,14 +1,11 @@
 from functools import lru_cache
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from typing import Optional
 
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env",
-        env_file_encoding="utf-8",
-        case_sensitive=True,
-        extra="ignore"
+        env_file=".env", env_file_encoding="utf-8", case_sensitive=True, extra="ignore"
     )
 
     APP_NAME: str = "tomato-live"
@@ -44,7 +41,7 @@ class Settings(BaseSettings):
     RIDER_LOCATION_UPDATE_INTERVAL_SECONDS: int = 5
 
     AI_PROVIDER: str = "mock"
-    AI_API_KEY: Optional[str] = None
+    AI_API_KEY: str | None = None
     AI_MODEL: str = "gpt-4o-mini"
 
     EVAL_ENABLED: bool = False

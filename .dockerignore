@@ -16,3 +16,5 @@ logs
 AUDIT_PLAN.md
 EXECUTION_LOG.md
 LOG.md
+.agents
+.ruff_cache

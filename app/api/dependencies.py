@@ -1,24 +1,22 @@
-from typing import Optional
-from fastapi import Depends, Header, HTTPException, status
-from sqlalchemy.ext.asyncio import AsyncSession
+from fastapi import Depends, Header
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
+from app.core.exceptions import AuthenticationError, AuthorizationError
 from app.core.security import decode_token
 from app.models.user import User
-from app.core.exceptions import AuthenticationError, AuthorizationError
 
 
 async def get_current_user(
-    authorization: Optional[str] = Header(None),
-    db: AsyncSession = Depends(get_db),
+    authorization: str | None = Header(None), db: AsyncSession = Depends(get_db)
 ) -> User:
     if not authorization or not authorization.startswith("Bearer "):
         raise AuthenticationError()
 
     token = authorization[7:]
     payload = decode_token(token)
-    if not payload:
+    if not payload or payload.type == "refresh":
         raise AuthenticationError("Invalid or expired token")
 
     result = await db.execute(select(User).where(User.id == payload.sub))
@@ -35,19 +33,19 @@ def require_role(*roles: str):
         if current_user.role.value not in roles:
             raise AuthorizationError(f"Required role: {', '.join(roles)}")
         return current_user
+
     return role_checker
 
 
 async def get_optional_user(
-    authorization: Optional[str] = Header(None),
-    db: AsyncSession = Depends(get_db),
-) -> Optional[User]:
+    authorization: str | None = Header(None), db: AsyncSession = Depends(get_db)
+) -> User | None:
     if not authorization or not authorization.startswith("Bearer "):
         return None
 
     token = authorization[7:]
     payload = decode_token(token)
-    if not payload:
+    if not payload or payload.type == "refresh":
         return None
 
     result = await db.execute(select(User).where(User.id == payload.sub))

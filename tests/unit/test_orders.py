@@ -1,13 +1,16 @@
-import pytest
 import uuid
 from decimal import Decimal
+
+import pytest
 from httpx import AsyncClient
-from app.models.order import OrderStatus
+
 from app.models.user import User
 
 
 @pytest.mark.asyncio
-async def test_create_order(client: AsyncClient, auth_headers_customer: dict, test_restaurant: User):
+async def test_create_order(
+    client: AsyncClient, auth_headers_customer: dict, test_restaurant: User
+):
     idempotency_key = str(uuid.uuid4())
     response = await client.post(
         "/api/orders",
@@ -33,7 +36,9 @@ async def test_create_order(client: AsyncClient, auth_headers_customer: dict, te
 
 
 @pytest.mark.asyncio
-async def test_create_order_idempotent(client: AsyncClient, auth_headers_customer: dict, test_restaurant: User):
+async def test_create_order_idempotent(
+    client: AsyncClient, auth_headers_customer: dict, test_restaurant: User
+):
     idempotency_key = str(uuid.uuid4())
     payload = {
         "restaurant_id": test_restaurant.id,
@@ -48,26 +53,35 @@ async def test_create_order_idempotent(client: AsyncClient, auth_headers_custome
     }
 
     # Same key + same payload replays original response
-    response1 = await client.post("/api/orders", json=payload, headers={**auth_headers_customer, "Idempotency-Key": idempotency_key})
+    response1 = await client.post(
+        "/api/orders",
+        json=payload,
+        headers={**auth_headers_customer, "Idempotency-Key": idempotency_key},
+    )
     assert response1.status_code == 201
 
-    response2 = await client.post("/api/orders", json=payload, headers={**auth_headers_customer, "Idempotency-Key": idempotency_key})
+    response2 = await client.post(
+        "/api/orders",
+        json=payload,
+        headers={**auth_headers_customer, "Idempotency-Key": idempotency_key},
+    )
     assert response2.status_code == 201
     assert response2.json()["id"] == response1.json()["id"]
 
     # Same key + different payload returns 409
     different_payload = {**payload, "total": "250.00"}
-    response3 = await client.post("/api/orders", json=different_payload, headers={**auth_headers_customer, "Idempotency-Key": idempotency_key})
+    response3 = await client.post(
+        "/api/orders",
+        json=different_payload,
+        headers={**auth_headers_customer, "Idempotency-Key": idempotency_key},
+    )
     assert response3.status_code == 409
     assert response3.json()["code"] == "IDEMPOTENCY_CONFLICT"
 
 
 @pytest.mark.asyncio
 async def test_idempotency_scoped_per_user_and_fk_error_distinct(
-    client: AsyncClient,
-    db_session,
-    auth_headers_customer: dict,
-    test_restaurant: User,
+    client: AsyncClient, db_session, auth_headers_customer: dict, test_restaurant: User
 ):
     from app.core.security import create_access_token, get_password_hash
     from app.models.user import UserRole
@@ -82,7 +96,9 @@ async def test_idempotency_scoped_per_user_and_fk_error_distinct(
     )
     db_session.add(customer2)
     await db_session.commit()
-    cust2_hdr = {"Authorization": f"Bearer {create_access_token({'sub': customer2.id, 'role': 'customer'})}"}
+    cust2_hdr = {
+        "Authorization": f"Bearer {create_access_token({'sub': customer2.id, 'role': 'customer'})}"
+    }
 
     shared_key = f"shared-{uuid.uuid4().hex[:12]}"
     payload = {
@@ -97,15 +113,25 @@ async def test_idempotency_scoped_per_user_and_fk_error_distinct(
         "dropoff_address": "Test Customer, Lucknow",
     }
 
-    r1 = await client.post("/api/orders", json=payload, headers={**auth_headers_customer, "Idempotency-Key": shared_key})
-    r2 = await client.post("/api/orders", json=payload, headers={**cust2_hdr, "Idempotency-Key": shared_key})
+    r1 = await client.post(
+        "/api/orders",
+        json=payload,
+        headers={**auth_headers_customer, "Idempotency-Key": shared_key},
+    )
+    r2 = await client.post(
+        "/api/orders", json=payload, headers={**cust2_hdr, "Idempotency-Key": shared_key}
+    )
     assert r1.status_code == 201
     assert r2.status_code == 201
     assert r1.json()["id"] != r2.json()["id"]
 
     # Unrelated IntegrityError (non-existent restaurant_id FK) must not be reported as 409 IDEMPOTENCY_CONFLICT
     bad_payload = {**payload, "restaurant_id": str(uuid.uuid4())}
-    r_bad = await client.post("/api/orders", json=bad_payload, headers={**auth_headers_customer, "Idempotency-Key": str(uuid.uuid4())})
+    r_bad = await client.post(
+        "/api/orders",
+        json=bad_payload,
+        headers={**auth_headers_customer, "Idempotency-Key": str(uuid.uuid4())},
+    )
     assert r_bad.status_code == 400
 
 
@@ -138,7 +164,11 @@ async def test_get_order(client: AsyncClient, auth_headers_customer: dict, test_
 
 @pytest.mark.asyncio
 async def test_update_order_status_restaurant(
-    client: AsyncClient, db_session, auth_headers_restaurant: dict, auth_headers_customer: dict, test_restaurant: User
+    client: AsyncClient,
+    db_session,
+    auth_headers_restaurant: dict,
+    auth_headers_customer: dict,
+    test_restaurant: User,
 ):
     from app.models.payment import Payment, PaymentStatus
 
@@ -193,7 +223,12 @@ async def test_update_order_status_restaurant(
 
 
 @pytest.mark.asyncio
-async def test_invalid_state_transition(client: AsyncClient, auth_headers_restaurant: dict, auth_headers_customer: dict, test_restaurant: User):
+async def test_invalid_state_transition(
+    client: AsyncClient,
+    auth_headers_restaurant: dict,
+    auth_headers_customer: dict,
+    test_restaurant: User,
+):
     idempotency_key = str(uuid.uuid4())
     create_response = await client.post(
         "/api/orders",
@@ -214,9 +249,7 @@ async def test_invalid_state_transition(client: AsyncClient, auth_headers_restau
 
     # Restaurant is allowed to mark READY, so PLACED -> READY hits INVALID_STATE_TRANSITION (409)
     response = await client.post(
-        f"/api/orders/{order_id}/status",
-        json={"status": "READY"},
-        headers=auth_headers_restaurant,
+        f"/api/orders/{order_id}/status", json={"status": "READY"}, headers=auth_headers_restaurant
     )
     assert response.status_code == 409
     assert response.json()["code"] == "INVALID_STATE_TRANSITION"

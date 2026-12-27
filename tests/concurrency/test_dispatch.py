@@ -1,26 +1,37 @@
-import pytest
-import uuid
 import asyncio
-from datetime import datetime, timedelta, timezone
+import uuid
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from httpx import AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
 
-from app.models.order import Order, OrderStatus
-from app.models.rider import Rider, RiderStatus
+import pytest
+from httpx import AsyncClient
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.models.offer import Offer, OfferStatus
-from app.models.user import User, UserRole
-from app.core.security import create_access_token, get_password_hash
+from app.models.order import Order, OrderStatus
 from app.services.dispatch_service import DispatchService
 
 
 @pytest.mark.asyncio
-async def test_dispatch_assigns_nearest_rider(client: AsyncClient, test_restaurant, test_customer, auth_headers_customer, auth_headers_restaurant, auth_headers_rider, test_rider, db_session: AsyncSession):
+async def test_dispatch_assigns_nearest_rider(
+    client: AsyncClient,
+    test_restaurant,
+    test_customer,
+    auth_headers_customer,
+    auth_headers_restaurant,
+    auth_headers_rider,
+    test_rider,
+    db_session: AsyncSession,
+):
     # Set rider location near the restaurant
     await client.post(
         f"/api/riders/{test_rider.id}/location",
-        json={"latitude": "26.850000", "longitude": "80.950000", "timestamp": datetime.now(timezone.utc).isoformat()},
+        json={
+            "latitude": "26.850000",
+            "longitude": "80.950000",
+            "timestamp": datetime.now(UTC).isoformat(),
+        },
         headers=auth_headers_rider,
     )
 
@@ -44,6 +55,7 @@ async def test_dispatch_assigns_nearest_rider(client: AsyncClient, test_restaura
 
     # Record succeeded payment before restaurant marks ACCEPTED -> READY
     from app.models.payment import Payment, PaymentStatus
+
     db_session.add(
         Payment(
             id=str(uuid.uuid4()),
@@ -64,9 +76,7 @@ async def test_dispatch_assigns_nearest_rider(client: AsyncClient, test_restaura
         headers=auth_headers_restaurant,
     )
     await client.post(
-        f"/api/orders/{order_id}/status",
-        json={"status": "READY"},
-        headers=auth_headers_restaurant,
+        f"/api/orders/{order_id}/status", json={"status": "READY"}, headers=auth_headers_restaurant
     )
 
     dispatch_service = DispatchService(db_session)
@@ -80,7 +90,13 @@ async def test_dispatch_assigns_nearest_rider(client: AsyncClient, test_restaura
 
 
 @pytest.mark.asyncio
-async def test_concurrent_duplicate_order_creation(make_isolated_client, db_session: AsyncSession, test_restaurant, test_customer, auth_headers_customer):
+async def test_concurrent_duplicate_order_creation(
+    make_isolated_client,
+    db_session: AsyncSession,
+    test_restaurant,
+    test_customer,
+    auth_headers_customer,
+):
     """Two concurrent requests with same Idempotency-Key and same payload return original 201 with 1 order row."""
     idempotency_key = str(uuid.uuid4())
     payload = {
@@ -97,30 +113,45 @@ async def test_concurrent_duplicate_order_creation(make_isolated_client, db_sess
 
     async def make_request():
         async with make_isolated_client() as ac:
-            return await ac.post("/api/orders", json=payload, headers={**auth_headers_customer, "Idempotency-Key": idempotency_key})
+            return await ac.post(
+                "/api/orders",
+                json=payload,
+                headers={**auth_headers_customer, "Idempotency-Key": idempotency_key},
+            )
 
     responses = await asyncio.gather(make_request(), make_request())
 
     status_codes = [r.status_code for r in responses]
-    assert status_codes == [201, 201], f"Unexpected statuses: {status_codes}, bodies: {[r.text for r in responses]}"
+    assert status_codes == [
+        201,
+        201,
+    ], f"Unexpected statuses: {status_codes}, bodies: {[r.text for r in responses]}"
 
     order_ids = {r.json()["id"] for r in responses}
     assert len(order_ids) == 1
 
     db_orders = (
-        await db_session.execute(
-            select(Order).where(
-                Order.customer_id == test_customer.id,
-                Order.idempotency_key == idempotency_key,
+        (
+            await db_session.execute(
+                select(Order).where(
+                    Order.customer_id == test_customer.id, Order.idempotency_key == idempotency_key
+                )
             )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     assert len(db_orders) == 1
 
 
 @pytest.mark.asyncio
 async def test_concurrent_offer_acceptance(
-    make_isolated_client, db_session: AsyncSession, test_restaurant, test_customer, test_rider, auth_headers_rider
+    make_isolated_client,
+    db_session: AsyncSession,
+    test_restaurant,
+    test_customer,
+    test_rider,
+    auth_headers_rider,
 ):
     """Two concurrent accepts on the same offer by the owning rider: exactly one 200 and one 409."""
     order = Order(
@@ -144,7 +175,7 @@ async def test_concurrent_offer_acceptance(
         rider_id=test_rider.id,
         status=OfferStatus.PENDING,
         sequence_number=1,
-        expires_at=datetime.now(timezone.utc) + timedelta(seconds=30),
+        expires_at=datetime.now(UTC) + timedelta(seconds=30),
     )
     db_session.add_all([order, offer])
     await db_session.commit()

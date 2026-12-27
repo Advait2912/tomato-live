@@ -1,10 +1,11 @@
-from typing import Any, Dict, Optional
-from fastapi import HTTPException, Request, status
+from enum import Enum
+from typing import Any
+
+from fastapi import Request, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-
-
-from enum import Enum
+from starlette.exceptions import HTTPException
 
 
 class ErrorCode(str, Enum):
@@ -28,24 +29,22 @@ class ErrorCode(str, Enum):
 class ErrorDetail(BaseModel):
     code: ErrorCode
     message: str
-    details: Optional[Dict[str, Any]] = None
+    details: dict[str, Any] | None = None
 
 
 class AppException(HTTPException):
     def __init__(
-        self,
-        status_code: int,
-        code: ErrorCode,
-        message: str,
-        details: Optional[Dict[str, Any]] = None,
+        self, status_code: int, code: ErrorCode, message: str, details: dict[str, Any] | None = None
     ):
         self.error_detail = ErrorDetail(code=code, message=message, details=details)
         super().__init__(status_code=status_code, detail=self.error_detail.model_dump())
 
 
 class ValidationError(AppException):
-    def __init__(self, message: str, details: Optional[Dict[str, Any]] = None):
-        super().__init__(status.HTTP_422_UNPROCESSABLE_ENTITY, ErrorCode.VALIDATION_ERROR, message, details)
+    def __init__(self, message: str, details: dict[str, Any] | None = None):
+        super().__init__(
+            status.HTTP_422_UNPROCESSABLE_ENTITY, ErrorCode.VALIDATION_ERROR, message, details
+        )
 
 
 class AuthenticationError(AppException):
@@ -69,7 +68,7 @@ class NotFoundError(AppException):
 
 
 class ConflictError(AppException):
-    def __init__(self, message: str, details: Optional[Dict[str, Any]] = None):
+    def __init__(self, message: str, details: dict[str, Any] | None = None):
         super().__init__(status.HTTP_409_CONFLICT, ErrorCode.CONFLICT, message, details)
 
 
@@ -162,9 +161,19 @@ class WebhookStaleEventError(AppException):
 
 
 async def app_exception_handler(request: Request, exc: AppException) -> JSONResponse:
+    return JSONResponse(status_code=exc.status_code, content=exc.error_detail.model_dump())
+
+
+async def validation_exception_handler(
+    request: Request, exc: RequestValidationError
+) -> JSONResponse:
+    # Omit raw inputs, which may contain passwords or bearer tokens.
+    fields = [{"field": ".".join(map(str, e["loc"])), "type": e["type"]} for e in exc.errors()]
     return JSONResponse(
-        status_code=exc.status_code,
-        content=exc.error_detail.model_dump(),
+        status_code=422,
+        content=ErrorDetail(
+            code=ErrorCode.VALIDATION_ERROR, message="Invalid request", details={"fields": fields}
+        ).model_dump(),
     )
 
 
@@ -173,12 +182,26 @@ async def http_exception_handler(request: Request, exc: HTTPException) -> JSONRe
         return JSONResponse(status_code=exc.status_code, content=exc.detail)
     return JSONResponse(
         status_code=exc.status_code,
-        content=ErrorDetail(code=ErrorCode.INTERNAL_ERROR, message=str(exc.detail)).model_dump(),
+        headers=exc.headers,
+        content=ErrorDetail(
+            code={
+                401: ErrorCode.AUTHENTICATION_ERROR,
+                403: ErrorCode.AUTHORIZATION_ERROR,
+                404: ErrorCode.NOT_FOUND,
+                409: ErrorCode.CONFLICT,
+            }.get(
+                exc.status_code,
+                ErrorCode.VALIDATION_ERROR if exc.status_code < 500 else ErrorCode.INTERNAL_ERROR,
+            ),
+            message=str(exc.detail),
+        ).model_dump(),
     )
 
 
 async def generic_exception_handler(request: Request, exc: Exception) -> JSONResponse:
     return JSONResponse(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-        content=ErrorDetail(code=ErrorCode.INTERNAL_ERROR, message="Internal server error").model_dump(),
+        content=ErrorDetail(
+            code=ErrorCode.INTERNAL_ERROR, message="Internal server error"
+        ).model_dump(),
     )

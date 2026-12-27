@@ -1,11 +1,14 @@
 import hashlib
 import json
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from datetime import UTC
+
+from fastapi import APIRouter, Depends, Header, HTTPException, status
 from fastapi.responses import JSONResponse
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.dependencies import get_current_user, require_role
 from app.core.database import get_db
 from app.core.exceptions import (
     IdempotencyConflictError,
@@ -13,13 +16,13 @@ from app.core.exceptions import (
     NotFoundError,
     PaymentRequiredError,
 )
+from app.models.idempotency_key import IdempotencyKey
 from app.models.order import Order, OrderStatus
 from app.models.payment import Payment, PaymentStatus
-from app.models.idempotency_key import IdempotencyKey
 from app.schemas.order import OrderCreate, OrderResponse, OrderStatusUpdate
-from app.api.dependencies import get_current_user, require_role
 
 router = APIRouter()
+require_customer = require_role("customer")
 
 
 def _compute_request_hash(payload: OrderCreate) -> str:
@@ -29,7 +32,9 @@ def _compute_request_hash(payload: OrderCreate) -> str:
 
 def _is_idempotency_violation(exc: IntegrityError) -> bool:
     orig = exc.orig
-    constraint = getattr(orig, "constraint_name", None) or getattr(getattr(orig, "diag", None), "constraint_name", None)
+    constraint = getattr(orig, "constraint_name", None) or getattr(
+        getattr(orig, "diag", None), "constraint_name", None
+    )
     if constraint:
         return constraint in {
             "idempotency_keys_pkey",
@@ -48,8 +53,10 @@ def _is_idempotency_violation(exc: IntegrityError) -> bool:
 @router.post("", response_model=OrderResponse, status_code=status.HTTP_201_CREATED)
 async def create_order(
     request: OrderCreate,
-    idempotency_key: str = Header(..., alias="Idempotency-Key"),
-    current_user=Depends(require_role("customer")),
+    idempotency_key: str = Header(
+        ..., alias="Idempotency-Key", min_length=1, max_length=64, pattern=r"\S"
+    ),
+    current_user=Depends(require_customer),
     db: AsyncSession = Depends(get_db),
 ):
     user_id = current_user.id
@@ -57,8 +64,7 @@ async def create_order(
 
     existing_key = await db.execute(
         select(IdempotencyKey).where(
-            IdempotencyKey.user_id == user_id,
-            IdempotencyKey.key == idempotency_key,
+            IdempotencyKey.user_id == user_id, IdempotencyKey.key == idempotency_key
         )
     )
     existing_record = existing_key.scalar_one_or_none()
@@ -69,6 +75,18 @@ async def create_order(
                 content=json.loads(existing_record.response_body),
             )
         raise IdempotencyConflictError(idempotency_key)
+
+    from app.models.user import User, UserRole
+
+    restaurant = await db.scalar(
+        select(User.id).where(
+            User.id == request.restaurant_id,
+            User.role == UserRole.RESTAURANT,
+            User.is_active.is_(True),
+        )
+    )
+    if restaurant is None:
+        raise HTTPException(status_code=400, detail="Invalid restaurant_id")
 
     order = Order(
         customer_id=user_id,
@@ -105,22 +123,20 @@ async def create_order(
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Order creation violates a database constraint",
-            )
+            ) from exc
         # Re-read the winning record to replay matching payloads or reject conflicts
         winner = (
             await db.execute(
                 select(IdempotencyKey).where(
-                    IdempotencyKey.user_id == user_id,
-                    IdempotencyKey.key == idempotency_key,
+                    IdempotencyKey.user_id == user_id, IdempotencyKey.key == idempotency_key
                 )
             )
         ).scalar_one_or_none()
         if winner and winner.request_hash == request_hash:
             return JSONResponse(
-                status_code=winner.response_status,
-                content=json.loads(winner.response_body),
+                status_code=winner.response_status, content=json.loads(winner.response_body)
             )
-        raise IdempotencyConflictError(idempotency_key)
+        raise IdempotencyConflictError(idempotency_key) from exc
 
     await db.refresh(order)
     return OrderResponse.model_validate(order)
@@ -128,9 +144,7 @@ async def create_order(
 
 @router.get("/{order_id}", response_model=OrderResponse)
 async def get_order(
-    order_id: str,
-    current_user=Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    order_id: str, current_user=Depends(get_current_user), db: AsyncSession = Depends(get_db)
 ):
     result = await db.execute(select(Order).where(Order.id == order_id))
     order = result.scalar_one_or_none()
@@ -145,7 +159,9 @@ async def get_order(
         or order.rider_id == current_user.id
     )
     if not is_admin and not is_owner:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to view this order")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to view this order"
+        )
 
     return OrderResponse.model_validate(order)
 
@@ -197,8 +213,7 @@ async def update_order_status(
         paid = (
             await db.execute(
                 select(Payment.id).where(
-                    Payment.order_id == order.id,
-                    Payment.status == PaymentStatus.SUCCEEDED.value,
+                    Payment.order_id == order.id, Payment.status == PaymentStatus.SUCCEEDED.value
                 )
             )
         ).scalar_one_or_none()
@@ -208,9 +223,11 @@ async def update_order_status(
     previous_status = order.status
     order.status = request.status
 
-    from datetime import datetime, timezone
-    from app.models.rider import Rider, RiderStatus
-    now = datetime.now(timezone.utc)
+    from datetime import datetime
+
+    from app.models.rider import Rider
+
+    now = datetime.now(UTC)
     if request.status == OrderStatus.ACCEPTED:
         order.accepted_at = now
     elif request.status == OrderStatus.READY:
@@ -234,12 +251,14 @@ async def update_order_status(
         rider = rider_result.scalar_one_or_none()
         if rider:
             from app.services.rider_state import RiderStateMachine
+
             RiderStateMachine.complete_order(rider)
 
     await db.commit()
     await db.refresh(order)
 
     from app.services.tracking_service import TrackingService
+
     await TrackingService(db).broadcast_status_update(order.id, order.status)
 
     return OrderResponse.model_validate(order)

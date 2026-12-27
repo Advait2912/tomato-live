@@ -1,5 +1,4 @@
 """Backward-compatible facade delegating to DispatchEngine, OfferManager, and RedispatchService."""
-from typing import List
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,7 +24,7 @@ class DispatchService:
     async def dispatch_order(self, order_id: str) -> bool:
         return await self.engine.dispatch_order(order_id)
 
-    async def _find_eligible_riders(self, order: Order) -> List[Rider]:
+    async def _find_eligible_riders(self, order: Order) -> list[Rider]:
         return await self.engine.find_eligible_riders(order)
 
     async def _create_offer(self, order: Order, rider: Rider) -> bool:

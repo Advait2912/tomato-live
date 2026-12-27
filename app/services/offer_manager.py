@@ -4,11 +4,12 @@ Lock ordering invariant:
   1. Offer row (atomic conditional UPDATE for accept_offer_atomic)
   2. Order row (SELECT ... FOR UPDATE)
   3. Rider row (SELECT ... FOR UPDATE)
-Following this strict order prevents deadlocks across concurrent workers and
-API requests.
+Acceptance checks capacity under the rider lock. Dispatch skips locked rows
+so competing workers can continue with other orders.
 """
+
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import SQLAlchemyError
@@ -41,11 +42,16 @@ class OfferManager:
 
     async def create_offer(self, order: Order, rider: Rider) -> bool:
         """Create a pending offer after re-checking rider capacity under row lock."""
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         expires_at = now + timedelta(seconds=settings.DISPATCH_OFFER_TIMEOUT_SECONDS)
 
+        # Refresh the candidate in the identity map after taking the lock. A concurrent
+        # acceptance may have changed current_load since the distance lookup.
         locked_rider_result = await self.db.execute(
-            select(Rider).where(Rider.id == rider.id).with_for_update(skip_locked=True)
+            select(Rider)
+            .where(Rider.id == rider.id)
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
         )
         locked_rider = locked_rider_result.scalar_one_or_none()
         if not locked_rider or locked_rider.status != RiderStatus.ONLINE:
@@ -94,7 +100,7 @@ class OfferManager:
 
     async def accept_offer_atomic(self, offer_id: str, rider_id: str) -> Order:
         """Atomically accept a pending, unexpired offer and cancel competing offers."""
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
 
         # Step 1: atomic CAS on Offer row prevents double-accept and expiry races
         cas_result = await self.db.execute(
@@ -182,13 +188,10 @@ class OfferManager:
 
     async def expire_offers(self) -> int:
         """Bulk-expire all overdue pending offers in a single statement."""
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         result = await self.db.execute(
             update(Offer)
-            .where(
-                Offer.status == OfferStatus.PENDING.value,
-                Offer.expires_at < now,
-            )
+            .where(Offer.status == OfferStatus.PENDING.value, Offer.expires_at < now)
             .values(status=OfferStatus.EXPIRED.value)
         )
         count = result.rowcount or 0

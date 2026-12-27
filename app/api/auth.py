@@ -1,11 +1,16 @@
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.security import create_access_token, create_refresh_token, get_password_hash, verify_password
-from app.models.user import User, UserRole
+from app.core.security import (
+    create_access_token,
+    create_refresh_token,
+    get_password_hash,
+    verify_password,
+)
 from app.models.rider import Rider, RiderStatus
+from app.models.user import User, UserRole
 from app.schemas.auth import LoginRequest, RegisterRequest, Token
 
 router = APIRouter()
@@ -15,9 +20,13 @@ _SELF_REGISTER_ROLES = {UserRole.CUSTOMER.value, UserRole.RESTAURANT.value, User
 
 @router.post("/register", response_model=Token, status_code=status.HTTP_201_CREATED)
 async def register(request: RegisterRequest, db: AsyncSession = Depends(get_db)):
-    existing = await db.execute(select(User).where((User.email == request.email) | (User.phone == request.phone)))
+    existing = await db.execute(
+        select(User).where((User.email == request.email) | (User.phone == request.phone))
+    )
     if existing.scalar_one_or_none():
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email or phone already registered")
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="Email or phone already registered"
+        )
 
     if request.role not in _SELF_REGISTER_ROLES:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid role")
@@ -65,14 +74,19 @@ async def login(request: LoginRequest, db: AsyncSession = Depends(get_db)):
 @router.post("/refresh", response_model=Token)
 async def refresh_token(refresh_token: str, db: AsyncSession = Depends(get_db)):
     from app.core.security import decode_token
+
     payload = decode_token(refresh_token)
     if not payload or payload.type != "refresh":
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token"
+        )
 
     result = await db.execute(select(User).where(User.id == payload.sub))
     user = result.scalar_one_or_none()
     if not user or not user.is_active:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found or inactive")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found or inactive"
+        )
 
     access_token = create_access_token({"sub": user.id, "role": user.role.value})
     new_refresh_token = create_refresh_token({"sub": user.id, "role": user.role.value})

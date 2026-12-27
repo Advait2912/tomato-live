@@ -38,6 +38,8 @@ services:
       - DATABASE_URL=postgresql+asyncpg://postgres:postgres@postgres:5432/tomato_live
       - REDIS_URL=redis://redis:6379/0
       - APP_ENV=development
+      - ENABLE_ROUTE_BATCHING=${ENABLE_ROUTE_BATCHING:-true}
+      - ENABLE_SURGE_DISPATCH=${ENABLE_SURGE_DISPATCH:-true}
       - DEBUG=false
       - SECRET_KEY=dev-secret-key-for-testing-only-32-chars-long
       - JWT_SECRET_KEY=dev-jwt-secret-key-for-testing-only-32-chars-long
@@ -68,6 +70,8 @@ services:
       - DATABASE_URL=postgresql+asyncpg://postgres:postgres@postgres:5432/tomato_live
       - REDIS_URL=redis://redis:6379/0
       - APP_ENV=development
+      - ENABLE_ROUTE_BATCHING=${ENABLE_ROUTE_BATCHING:-true}
+      - ENABLE_SURGE_DISPATCH=${ENABLE_SURGE_DISPATCH:-true}
       - DEBUG=false
       - SECRET_KEY=dev-secret-key-for-testing-only-32-chars-long
       - JWT_SECRET_KEY=dev-jwt-secret-key-for-testing-only-32-chars-long

@@ -1,8 +1,7 @@
 import os
 import uuid
-from typing import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable
 
-import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.engine import make_url
@@ -10,8 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import NullPool
 
 TEST_DATABASE_URL = os.getenv(
-    "TEST_DATABASE_URL",
-    "postgresql+asyncpg://postgres:postgres@postgres:5432/tomato_live_test",
+    "TEST_DATABASE_URL", "postgresql+asyncpg://postgres:postgres@postgres:5432/tomato_live_test"
 )
 TEST_REDIS_URL = os.getenv("TEST_REDIS_URL", "redis://redis:6379/1")
 
@@ -34,18 +32,15 @@ from app.core.config import get_settings
 from app.core.database import Base, get_db
 from app.core.security import create_access_token, get_password_hash
 from app.main import create_app
-from app.models.user import User, UserRole
 from app.models.rider import Rider, RiderStatus
+from app.models.user import User, UserRole
 
 get_settings.cache_clear()
 
 
 @pytest_asyncio.fixture(scope="session")
 async def test_engine():
-    engine = create_async_engine(
-        TEST_DATABASE_URL,
-        poolclass=NullPool,
-    )
+    engine = create_async_engine(TEST_DATABASE_URL, poolclass=NullPool)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     yield engine
@@ -82,7 +77,9 @@ async def client(db_session: AsyncSession) -> AsyncGenerator[AsyncClient, None]:
 
 
 @pytest_asyncio.fixture
-def make_isolated_client(test_session_factory: async_sessionmaker[AsyncSession]) -> Callable[[], AsyncClient]:
+def make_isolated_client(
+    test_session_factory: async_sessionmaker[AsyncSession],
+) -> Callable[[], AsyncClient]:
     """Create an AsyncClient where every request uses its own DB session on the test DB."""
     app = create_app()
 
@@ -143,12 +140,7 @@ async def test_rider(db_session: AsyncSession) -> User:
     db_session.add(user)
     await db_session.flush()
 
-    rider = Rider(
-        id=user.id,
-        capacity=2,
-        current_load=0,
-        status=RiderStatus.ONLINE,
-    )
+    rider = Rider(id=user.id, capacity=2, current_load=0, status=RiderStatus.ONLINE)
     db_session.add(rider)
     await db_session.commit()
     await db_session.refresh(user)

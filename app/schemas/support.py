@@ -1,12 +1,11 @@
-from typing import Optional
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class SupportAskRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     question: str = Field(..., min_length=1, max_length=1000)
-    order_id: Optional[str] = Field(default=None)
+    order_id: str | None = Field(default=None)
 
 
 class SupportAskResponse(BaseModel):
@@ -15,5 +14,5 @@ class SupportAskResponse(BaseModel):
     answer: str
     sources: list[str] = []
     confidence: float = Field(..., ge=0, le=1)
-    delay_reason: Optional[str] = None
+    delay_reason: str | None = None
     tools_used: list[str] = []
