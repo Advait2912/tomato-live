@@ -1,8 +1,22 @@
 # Tomato Live
 
+**A runnable order-dispatch backend for learning real-time logistics systems.**
+
 [Live API](https://3.6.164.72.sslip.io) · [Health](https://3.6.164.72.sslip.io/health) · [Swagger UI](https://3.6.164.72.sslip.io/docs) · [OpenAPI JSON](https://3.6.164.72.sslip.io/openapi.json) · [Architecture](ARCHITECTURE.md)
 
 Order dispatch and real-time tracking backend built for the India AI Open 2026 Round 2 challenge. Built with FastAPI (HTTP and SSE), PostgreSQL/PostGIS (durable order state and assignments), Redis (geospatial indexing, freshness tracking, and Pub/Sub), and a dedicated async dispatch worker. The live deployment runs on AWS (`ap-south-1`, Mumbai) behind Caddy with automatic TLS.
+
+## What to explore
+
+- How a dispatch worker ranks nearby riders, tracks availability and retries offers.
+- How PostgreSQL locks and idempotency prevent over-allocation and duplicate orders.
+- How SSE, signed payment events and an optional AI support endpoint fit into the lifecycle.
+
+**Verified workload:** 300 orders, 100 riders, 30.26 seconds on AWS HTTPS, zero duplicate assignments or capacity violations. See the [benchmark details](#verified-results) for the workload and limitations.
+
+[Quick start](#local-setup) · [Order walkthrough](#order-lifecycle-walkthrough) · [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md)
+
+The hosted API is a submission/demo environment, not a service for real deliveries. Inspect its documentation or health endpoint; run simulations and load tests only on your own isolated local instance.
 
 ## Local Setup
 
@@ -19,7 +33,7 @@ Swagger UI is available at `http://localhost:8000/docs`. The development Compose
 
 ## Authentication & Test Actors
 
-Evaluation identities allow isolated testing without shared accounts. Set `BASE` to `https://3.6.164.72.sslip.io` to target the live deployment instead of localhost:
+Evaluation identities support isolated local development. Keep `BASE` pointed at your own local instance; do not create test orders or load-test the hosted submission endpoint:
 
 ```sh
 BASE=http://localhost:8000
@@ -56,7 +70,7 @@ The [simulator](simulator/simulate.py) exercises the full delivery lifecycle. Pa
 
 - **Body:** `{"id":"evt-001","type":"payment.succeeded","data":{"order_id":"<id>","amount":150}}`
 - **Header:** `X-Signature: t=<unix_seconds>,v1=<hex_digest>` where the digest is `HMAC-SHA256(secret, "<t>.<raw_body>")`
-- **Evaluation secret:** `whsec_aiopen_r2_test` (replace with a private secret and set `EVAL_ENABLED=false` outside evaluation)
+- **Evaluation secret:** use the secret configured for your isolated test instance. Never publish a live key; use a fresh private secret and set `EVAL_ENABLED=false` outside evaluation.
 
 ## API & Feature Matrix
 
@@ -152,6 +166,10 @@ docker compose -f docker-compose.prod.yml build app worker
 docker compose -f docker-compose.prod.yml run --rm app alembic upgrade head
 docker compose -f docker-compose.prod.yml up -d
 ```
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for local development, regression tests, and safe test-environment requirements.
 
 ## AI Usage
 
